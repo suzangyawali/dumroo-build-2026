@@ -1,0 +1,19 @@
+{
+  "skills": {
+    "backend-architect": {
+      "commit": "d6dfedefb4b137ed2b06ac17dda7c22e66182ab7",
+      "computedHash": "8e19429dd80f13687434a985c1b5bccbebed3a361f48107942d55c8238f32f10",
+      "skillPath": "skills/backend-architect/SKILL.md",
+      "source": "rmyndharis/antigravity-skills",
+      "sourceType": "github"
+    },
+    "fastapi": {
+      "commit": "0ec2409769f0e71e6e25d930ef9bd58bce56dd5c",
+      "computedHash": "444555d7e48d591b31a658d8eab3037ca80653973de7b21c542e8eb6e8ca7aa5",
+      "skillPath": "fastapi/.agents/skills/fastapi/SKILL.md",
+      "source": "fastapi/fastapi",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
