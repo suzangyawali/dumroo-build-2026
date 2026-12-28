@@ -1,0 +1,134 @@
+name: Deploy to Render
+
+on:
+  workflow_run:
+    workflows:
+      - CI
+    types:
+      - completed
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-deploy-main
+  cancel-in-progress: false
+
+jobs:
+  deploy-backend:
+    name: Deploy Backend to Render
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.conclusion == 'success'
+    steps:
+      - name: Trigger Render backend deploy hook
+        env:
+          RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_BACKEND_DEPLOY_HOOK }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+
+          hook = os.environ.get("RENDER_DEPLOY_HOOK", "").strip()
+          if not hook:
+              print("::error::Missing required GitHub Actions secret RENDER_BACKEND_DEPLOY_HOOK.", file=sys.stderr)
+              sys.exit(1)
+
+          req = urllib.request.Request(hook, method="POST", data=b"")
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  status = resp.status
+          except urllib.error.HTTPError as exc:
+              print(f"::error::Render backend deploy hook failed with HTTP {exc.code}.", file=sys.stderr)
+              sys.exit(1)
+          except urllib.error.URLError as exc:
+              print(f"::error::Render backend deploy hook request failed: {exc.reason}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Render backend deploy hook triggered successfully (HTTP {status}).")
+          PY
+
+      - name: Verify deployed backend health endpoint
+        env:
+          RENDER_BACKEND_URL: ${{ vars.RENDER_BACKEND_URL }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          base_url = os.environ.get("RENDER_BACKEND_URL", "").strip().rstrip("/")
+          if not base_url:
+              print("::notice::RENDER_BACKEND_URL variable is not set; skipping live /health verification.")
+              sys.exit(0)
+
+          health_url = f"{base_url}/health"
+          # Allow Render time to begin building and settle after the webhook returns.
+          time.sleep(20)
+          deadline = time.monotonic() + 240
+          last_error = "no response"
+
+          while time.monotonic() < deadline:
+              try:
+                  with urllib.request.urlopen(health_url, timeout=15) as resp:
+                      body = json.loads(resp.read().decode("utf-8"))
+                      if resp.status == 200 and body.get("status") == "ok" and body.get("service") == "agenttrust-api":
+                          print(f"Backend health verified: status={body['status']} mode={body.get('mode')}")
+                          sys.exit(0)
+                      last_error = f"HTTP {resp.status}, status={body.get('status')}"
+              except (urllib.error.URLError, urllib.error.HTTPError, ValueError, TimeoutError) as exc:
+                  last_error = str(exc)
+              time.sleep(10)
+
+          print(f"::error::Backend /health check did not reach status=ok within timeout ({last_error}).", file=sys.stderr)
+          sys.exit(1)
+          PY
+
+  deploy-frontend:
+    name: Deploy Frontend to Render
+    runs-on: ubuntu-latest
+    needs:
+      - deploy-backend
+    if: >-
+      success() &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.conclusion == 'success'
+    steps:
+      - name: Trigger Render frontend deploy hook
+        env:
+          RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_FRONTEND_DEPLOY_HOOK }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+
+          hook = os.environ.get("RENDER_DEPLOY_HOOK", "").strip()
+          if not hook:
+              print("::error::Missing required GitHub Actions secret RENDER_FRONTEND_DEPLOY_HOOK.", file=sys.stderr)
+              sys.exit(1)
+
+          req = urllib.request.Request(hook, method="POST", data=b"")
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  status = resp.status
+          except urllib.error.HTTPError as exc:
+              print(f"::error::Render frontend deploy hook failed with HTTP {exc.code}.", file=sys.stderr)
+              sys.exit(1)
+          except urllib.error.URLError as exc:
+              print(f"::error::Render frontend deploy hook request failed: {exc.reason}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Render frontend deploy hook triggered successfully (HTTP {status}).")
+          PY

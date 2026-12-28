@@ -1,0 +1,66 @@
+# Render Blueprint specification for AgentTrust.
+# Existing manually managed Render services are preserved unless explicitly linked as a Blueprint.
+# Auto-deploy is disabled so GitHub Actions triggers deploy hooks only after CI passes on main.
+
+services:
+  - type: web
+    name: agenttrust-backend
+    runtime: python
+    rootDir: backend
+    autoDeploy: false
+    healthCheckPath: /health
+    buildCommand: if ! command -v uv >/dev/null 2>&1; then pip install --no-cache-dir uv; fi && uv sync --locked --no-dev
+    startCommand: .venv/bin/uvicorn agenttrust.main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.13"
+      - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_DB
+        value: agenttrust
+      - key: MONGODB_SERVER_SELECTION_TIMEOUT_MS
+        value: "5000"
+      - key: TEACHER_DEMO_TOKEN
+        sync: false
+      - key: DEMO_ADMIN_TOKEN
+        sync: false
+      # Keep false outside the dedicated public hackathon demo deployment.
+      - key: EXPOSE_DEMO_CREDENTIALS
+        value: "false"
+      # Set to the deployed frontend static site origin (comma-separated if multiple).
+      - key: CORS_ORIGINS
+        sync: false
+      - key: AUDITOR_PRIVATE_KEY
+        sync: false
+      - key: AUDITOR_PUBLIC_KEY
+        sync: false
+      - key: AUDITOR_KEY_ID
+        sync: false
+      - key: AGENT_MODE
+        value: mock
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-20b
+      - key: GROQ_TIMEOUT_SECONDS
+        value: "30"
+      - key: GROQ_MAX_RETRIES
+        value: "2"
+
+  - type: web
+    name: agenttrust-frontend
+    runtime: static
+    rootDir: frontend
+    autoDeploy: false
+    buildCommand: npm ci && npx tsc --noEmit && npm run build
+    staticPublishPath: dist
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      # Set to the public backend Web Service base URL (no secrets).
+      - key: VITE_API_BASE_URL
+        sync: false
