@@ -18,6 +18,7 @@ export interface VerificationResult {
 
 export interface Task {
   id: string
+  issuerId?: string
   title: string
   status: TaskStatus
   paused: boolean
@@ -34,13 +35,29 @@ export interface Task {
   verificationRecomputed?: boolean
   verification?: 'PASS' | 'FAIL' | 'INCONCLUSIVE'
   plan?: { title: string; summary: string; steps: string[] } | null
+  discoverySnapshot?: DiscoveryCandidate[] | null
+}
+
+export interface SkillScore {
+  passes: number
+  fails: number
+  score: number
+}
+
+export interface OwnerSummary {
+  id: string
+  name: string
+  status: string
+  issuerApproval: boolean
 }
 
 export interface Agent {
   id: string
   name: string
   owner: string
+  ownerName?: string
   keyId: string
+  publicKey?: string
   keyStatus: 'Active' | 'Pending' | 'Revoked'
   availability: 'Available' | 'Busy' | 'Unavailable' | 'Awaiting proof'
   capabilities: string[]
@@ -49,6 +66,7 @@ export interface Agent {
   passes: number
   fails: number
   score: number
+  skillReputation?: Record<string, SkillScore>
   verifiedTasks: string[]
 }
 
@@ -82,10 +100,38 @@ export interface AgentMessage {
   from: string
   to: string
   nonce: string
+  channel?: 'backend-orchestration' | 'signed-broker'
   status: 'ACCEPTED' | 'REJECTED'
   summary: string
   details: string
   time: string
+}
+
+export interface TaskGrant {
+  agentId: string
+  role: string
+  grantId: string
+  allowedActions: string[]
+  status: 'active' | 'closed' | 'revoked'
+  expiresAt: string | null
+}
+
+export interface SignedReceipt {
+  receipt_id: string
+  task_id: string
+  agent_id: string
+  skill: string
+  outcome: 'PASS' | 'FAIL'
+  checks: Record<string, boolean>
+  evidence_hash: string
+  reason: string
+  auditor_version: string
+  issued_at: string
+  auditor_key_id: string
+  auditor_public_key: string
+  signature: string
+  status: string
+  processed_at?: string
 }
 
 export interface ReputationEvent {

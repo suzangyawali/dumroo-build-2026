@@ -1,5 +1,6 @@
 import { useState } from 'react'
-import { Card, Chip, Facts, Page } from '../ui'
+import { ChevronDown } from 'lucide-react'
+import { Card, Chip, Facts, Page, statusTone } from '../ui'
 
 type Skill = 'linear_equation_solving' | 'quadratic_equation_solving'
 interface Challenge { id: number; skill: Skill; question: string; expected: number[] }
@@ -11,6 +12,7 @@ export default function Canary() {
   const [challenge, setChallenge] = useState<Challenge | null>(null)
   const [response, setResponse] = useState('')
   const [result, setResult] = useState<'QUALIFIED' | 'UNQUALIFIED' | null>(null)
+
   const issue = () => {
     const firstRoot = 1 + Math.floor(Math.random() * 8)
     if (skill === 'linear_equation_solving') {
@@ -34,6 +36,7 @@ export default function Canary() {
     setResponse('')
     setResult(null)
   }
+
   const submit = () => {
     if (!challenge || !response.trim()) return
     const values = responseValues(response)
@@ -41,47 +44,54 @@ export default function Canary() {
     setResult(matches ? 'QUALIFIED' : 'UNQUALIFIED')
   }
 
-  return <Page title="Canary qualification">
-    <Card className="bad-box">
-      <h2>Controlled canary demonstration</h2>
-      <p>This browser-only challenge generator uses synthetic values and performs a simple local answer comparison. It does not contact an agent, use SymPy, sign a receipt, or change reputation.</p>
-    </Card>
-    <Card><h2>Issue a synthetic qualification challenge</h2>
-      <Facts className="three" items={[
-        ['Test account', <code>SOLVER-NEW</code>],
-        ['Status', <Chip>{!challenge ? 'Awaiting challenge' : result ?? 'Awaiting response'}</Chip>],
-        ['Reputation impact', 'None'],
-      ]} />
-      <div className="grid">
-        <label className="field">Synthetic target<select disabled><option>SOLVER-NEW · test account</option></select><small>No registered or external agent receives this challenge.</small></label>
-        <label className="field">Capability to check<select value={skill} onChange={event => setSkill(event.target.value === 'quadratic_equation_solving' ? 'quadratic_equation_solving' : 'linear_equation_solving')}><option value="linear_equation_solving">linear_equation_solving</option><option value="quadratic_equation_solving">quadratic_equation_solving</option></select><small>Qualification is limited to the selected skill.</small></label>
+  return <Page
+    title="Skill sandbox"
+    sub="Browser-local qualification exercise; isolated from backend SymPy verification and reputation."
+  >
+    <div className="note-banner warn-box">
+      <span><b>Local browser sandbox:</b> Synthetic challenge values only. Does not contact an agent, call SymPy, sign receipts, or modify reputation.</span>
+      <Chip tone="warn">No reputation impact</Chip>
+    </div>
+
+    <Card>
+      <div className="row between">
+        <div><h2>Synthetic qualification test</h2><small>Target: <code>SOLVER-NEW</code></small></div>
+        <Chip tone={statusTone(result ?? 'Pending')}>{!challenge ? 'Awaiting challenge' : result ?? 'Awaiting response'}</Chip>
       </div>
-      <div className="row control-actions"><button className="btn primary" onClick={issue}>Generate new challenge</button></div>
+
+      <div className="grid">
+        <label className="field">Synthetic target<select disabled><option>SOLVER-NEW · test account</option></select></label>
+        <label className="field">Skill to check
+          <select value={skill} onChange={event => setSkill(event.target.value === 'quadratic_equation_solving' ? 'quadratic_equation_solving' : 'linear_equation_solving')}>
+            <option value="linear_equation_solving">linear_equation_solving</option>
+            <option value="quadratic_equation_solving">quadratic_equation_solving</option>
+          </select>
+        </label>
+      </div>
+
+      <div><button className="btn primary" onClick={issue}>Generate challenge</button></div>
+
       {challenge && <div className="tile stack" role="status">
-        <div className="row between"><b>CANARY-LOCAL-{String(challenge.id).padStart(3, '0')}</b><Chip tone="info">Synthetic challenge</Chip></div>
-        <small>{challenge.skill} · expected response remains hidden until checked</small>
+        <div className="row between"><b>CANARY-LOCAL-{String(challenge.id).padStart(3, '0')}</b><Chip tone="info">{challenge.skill}</Chip></div>
         <code>{challenge.question}</code>
-        <label className="field">Test response<input value={response} onChange={event => setResponse(event.target.value)} placeholder={challenge.skill.startsWith('linear') ? 'Example format: x=4' : 'Example format: 2, 5'} /></label>
-        <div className="row control-actions"><button className="btn" onClick={submit} disabled={!response.trim() || Boolean(result)}>Check local response</button>
-          {result && <Chip tone={result === 'QUALIFIED' ? 'info' : 'bad'}>{result}</Chip>}</div>
+        <div className="row">
+          <label className="field" style={{ flex: 1 }}>Response
+            <input value={response} onChange={event => setResponse(event.target.value)} placeholder={challenge.skill.startsWith('linear') ? 'e.g. x=4' : 'e.g. 2, 5'} />
+          </label>
+          <button className="btn primary" style={{ alignSelf: 'end' }} onClick={submit} disabled={!response.trim() || Boolean(result)}>Check locally</button>
+        </div>
         {result && <Facts items={[
           ['Expected answer', challenge.expected.map(value => `x=${value}`).join(', ')],
           ['Submitted response', response],
-          ['Outcome', result],
-          ['Reputation update', 'None'],
+          ['Outcome', <Chip tone={statusTone(result)}>{result}</Chip>],
+          ['Reputation impact', 'None (local sandbox)'],
         ]} />}
       </div>}
-      <h3>Qualification rules and limitations</h3>
-      <ul className="lines">{[
-        'Each challenge is generated locally and uses synthetic values.',
-        'The expected response is hidden until a response is checked.',
-        'The selected skill is the only capability this challenge intends to represent.',
-        'The browser comparison is not a trusted qualification decision; production requires an independent backend verifier.',
-      ].map(rule => <li key={rule}>{rule}</li>)}</ul>
     </Card>
-    <Card><h2>Challenge history</h2><p className="muted">{challenge ? 'Most recent in-memory challenge:' : 'No challenge has been generated in this session.'}</p>
-      {challenge && <div className="tile"><div className="row between"><b>CANARY-LOCAL-{String(challenge.id).padStart(3, '0')}</b><Chip tone={result === 'UNQUALIFIED' ? 'bad' : result === 'QUALIFIED' ? 'info' : 'line'}>{result ?? 'AWAITING RESPONSE'}</Chip></div>
-        <small>{challenge.skill} · {challenge.question}</small></div>}
-      <small>Challenge history resets with this browser session and is not audit-grade evidence.</small></Card>
+
+    <details className="disclosure">
+      <summary><span>Qualification rules & limitations</span><ChevronDown size={15} /></summary>
+      <small>Challenges run only in browser memory and reset on reload. Production agent qualification requires independent backend SymPy checks and key-proved identities.</small>
+    </details>
   </Page>
 }

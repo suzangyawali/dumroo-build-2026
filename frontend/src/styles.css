@@ -80,11 +80,19 @@ main>.title+*{margin-top:8px}
 .title{margin-bottom:4px}
 
 /* Connection Overlay */
-.connection-overlay{position:fixed;inset:0;background:rgba(17,31,48,.62);backdrop-filter:blur(4px);z-index:40;display:grid;place-items:center;padding:20px}
-.connection-card{width:min(440px,100%);background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:28px;display:grid;gap:14px;box-shadow:0 20px 56px rgba(17,31,48,.28)}
+.connection-overlay{position:fixed;inset:0;background:rgba(17,31,48,.62);backdrop-filter:blur(4px);z-index:40;display:grid;place-items:center;padding:20px;overflow-y:auto}
+.connection-card{width:min(760px,100%);background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:26px;display:grid;gap:16px;box-shadow:0 20px 56px rgba(17,31,48,.28)}
 .connection-card>svg{color:var(--navy)}
-.connection-card h1{font-size:25px}
+.connection-card h1{font-size:23px}
 .connection-card p{color:var(--muted)}
+.role-summary{background:var(--goodbg);border:1px solid var(--good-line);border-radius:8px;padding:12px 14px;display:grid;gap:4px}
+.cred-columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;padding:14px;border:1px solid var(--line);border-radius:8px;background:var(--soft)}
+.cred-section{display:grid;gap:10px;align-content:start}
+.cred-section+.cred-section{border-left:1px solid var(--line);padding-left:18px}
+.cred-section h3{font-size:14px;font-weight:600;color:var(--ink)}
+.copy-row{display:flex;gap:8px;align-items:center}
+.copy-row .token-display{font-family:'IBM Plex Mono',monospace;font-size:12.5px;min-width:0;flex:1;background:var(--bg);color:var(--ink)}
+.copy-row .btn{flex-shrink:0}
 
 /* Layout Primitives */
 .row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
@@ -206,6 +214,9 @@ dialog>*+*,dialog form>*+*{margin-top:14px}
 }
 @media(max-width:760px){
   .desk,.search,.workspace,.crumb{display:none!important}
+  .cred-columns{grid-template-columns:1fr;gap:14px}
+  .cred-section+.cred-section{border-left:0;border-top:1px solid var(--line);padding-left:0;padding-top:14px}
+  .connection-card{padding:18px}
   .mob{display:block}
   .grid.mob,.facts.mob{display:grid}
   .grid.two.mob{grid-template-columns:1fr 1fr!important}

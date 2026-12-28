@@ -1,16 +1,35 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import {
   type Agent, type AgentMessage, type AgentReview, type AttackName, type AttackReport, type AuditEvent,
-  type AuditorKeyInfo, type DiscoveryCandidate, type ReputationEvent, type Task, type TaskStatus,
+  type AuditorKeyInfo, type DiscoveryCandidate, type OwnerSummary, type ReputationEvent, type SignedReceipt,
+  type Task, type TaskGrant, type TaskStatus,
 } from './data'
 
-const API = '/api/v1'
+const API_ROOT = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
+const API = `${API_ROOT}/api/v1`
 const STAGE_DELAY = 1800
 type APIStatus = 'disconnected' | 'connecting' | 'connected' | 'error'
 type AgentMode = 'mock' | 'groq'
+export type TokenKind = 'demo_user' | 'demo_admin'
+export type UnifiedSessionInfo = {
+  authenticated: boolean
+  actor: string
+  admin_actor: string
+  role: string
+  role_label: string
+  permissions: string[]
+}
+export type DemoCredentialsState = {
+  loading: boolean
+  enabled: boolean
+  teacherDemoToken: string | null
+  demoAdminToken: string | null
+  error: string
+}
 
 const emptyTask: Task = {
   id: 'TASK-000',
+  issuerId: 'TEACHER-001',
   title: 'No task created',
   status: 'CREATED',
   paused: false,
@@ -97,6 +116,9 @@ export function isActive(task: Task) {
 function useStoreValue() {
   const [task, setTask] = useState<Task>(emptyTask)
   const [agents, setAgents] = useState<Agent[]>([])
+  const [owners, setOwners] = useState<OwnerSummary[]>([])
+  const [taskReceipts, setTaskReceipts] = useState<SignedReceipt[]>([])
+  const [taskAssignments, setTaskAssignments] = useState<TaskGrant[]>([])
   const [events, setEvents] = useState<AuditEvent[]>([])
   const [messages, setMessages] = useState<AgentMessage[]>([])
   const [reputationEvents, setReputationEvents] = useState<ReputationEvent[]>([])
@@ -110,21 +132,83 @@ function useStoreValue() {
   const [toast, setToast] = useState('')
   const [accessToken, setAccessToken] = useState('')
   const [adminToken, setAdminToken] = useState('')
+  const [sessionActor, setSessionActor] = useState('')
+  const [sessionAdminActor, setSessionAdminActor] = useState('')
+  const [sessionRoleLabel, setSessionRoleLabel] = useState('')
+  const [sessionPermissions, setSessionPermissions] = useState<string[]>([])
+  const [authSubmitting, setAuthSubmitting] = useState(false)
+  const [demoCredentials, setDemoCredentials] = useState<DemoCredentialsState>({
+    loading: true,
+    enabled: false,
+    teacherDemoToken: null,
+    demoAdminToken: null,
+    error: '',
+  })
   const [connectSeq, setConnectSeq] = useState(0)
   const [apiStatus, setApiStatus] = useState<APIStatus>('disconnected')
   const [apiError, setApiError] = useState('')
   const timer = useRef<number | undefined>(undefined)
 
+  const loadDemoCredentials = useCallback(async () => {
+    setDemoCredentials(prev => ({ ...prev, loading: true, error: '' }))
+    try {
+      const response = await fetch(`${API}/demo/credentials`, { cache: 'no-store' })
+      if (response.status === 404) {
+        setDemoCredentials({
+          loading: false,
+          enabled: false,
+          teacherDemoToken: null,
+          demoAdminToken: null,
+          error: '',
+        })
+        return
+      }
+      if (!response.ok) {
+        throw new Error(`Could not load demo credentials (${response.status}).`)
+      }
+      const payload = await response.json() as {
+        enabled?: boolean
+        teacher_demo_token?: string | null
+        demo_admin_token?: string | null
+      }
+      setDemoCredentials({
+        loading: false,
+        enabled: Boolean(payload.enabled),
+        teacherDemoToken: payload.teacher_demo_token ?? null,
+        demoAdminToken: payload.demo_admin_token ?? null,
+        error: '',
+      })
+    } catch (error) {
+      setDemoCredentials({
+        loading: false,
+        enabled: false,
+        teacherDemoToken: null,
+        demoAdminToken: null,
+        error: error instanceof Error ? error.message : 'Unable to reach backend credential endpoint.',
+      })
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!accessToken) {
+      void loadDemoCredentials()
+    }
+  }, [accessToken, loadDemoCredentials])
+
   const refresh = useCallback(async () => {
     if (!accessToken) return
     const data = await request<{
-      task: Task; agents: Agent[]; events: AuditEvent[]; messages: AgentMessage[]
+      task: Task; agents: Agent[]; owners?: OwnerSummary[]; taskReceipts?: SignedReceipt[]
+      taskAssignments?: TaskGrant[]; events: AuditEvent[]; messages: AgentMessage[]
       reputationEvents: ReputationEvent[]; discovery: DiscoveryCandidate[]
       attackReports: AttackReport[]; completed: number; agentMode: AgentMode
     }>('/dashboard', accessToken)
     setAgentMode(data.agentMode)
     setTask(data.task)
     setAgents(data.agents)
+    setOwners(data.owners ?? [])
+    setTaskReceipts(data.taskReceipts ?? [])
+    setTaskAssignments(data.taskAssignments ?? [])
     setEvents(data.events)
     setMessages(data.messages)
     setReputationEvents(data.reputationEvents)
@@ -141,7 +225,8 @@ function useStoreValue() {
     setApiStatus('connecting')
     setApiError('')
     request<{
-      task: Task; agents: Agent[]; events: AuditEvent[]; messages: AgentMessage[]
+      task: Task; agents: Agent[]; owners?: OwnerSummary[]; taskReceipts?: SignedReceipt[]
+      taskAssignments?: TaskGrant[]; events: AuditEvent[]; messages: AgentMessage[]
       reputationEvents: ReputationEvent[]; discovery: DiscoveryCandidate[]
       attackReports: AttackReport[]; completed: number; agentMode: AgentMode
     }>('/dashboard', accessToken).then(data => {
@@ -150,6 +235,9 @@ function useStoreValue() {
       setAuto(data.task.id !== 'TASK-000' && !data.task.paused && Boolean(NEXT[data.task.status]))
       setWorkflowError('')
       setAgents(data.agents)
+      setOwners(data.owners ?? [])
+      setTaskReceipts(data.taskReceipts ?? [])
+      setTaskAssignments(data.taskAssignments ?? [])
       setEvents(data.events)
       setMessages(data.messages)
       setReputationEvents(data.reputationEvents)
@@ -265,22 +353,61 @@ function useStoreValue() {
   }
 
   return {
-    task, agents, events, messages, reputationEvents, discovery, attackReports, completed, agentMode, auditorKey, auto, workflowError, toast, setToast,
-    apiStatus, apiError, accessToken, refresh,
-    adminTokenPresent: Boolean(adminToken),
-    setDemoAdminToken(token: string) {
-      setAdminToken(token.trim())
-      setToast(token.trim() ? 'Demo-admin token updated in memory.' : 'Demo-admin token cleared.')
-    },
-    setCredentials(teacher: string, admin: string) {
-      setAdminToken(admin.trim())
-      setAccessToken(teacher.trim())
-      setConnectSeq(seq => seq + 1)
+    task, agents, owners, taskReceipts, taskAssignments, events, messages, reputationEvents, discovery, attackReports, completed, agentMode, auditorKey, auto, workflowError, toast, setToast,
+    apiStatus, apiError, accessToken, adminToken, refresh,
+    sessionActor,
+    sessionAdminActor,
+    sessionRoleLabel,
+    sessionPermissions,
+    authSubmitting,
+    demoCredentials,
+    reloadDemoCredentials: loadDemoCredentials,
+    async enterAgentTrust(rawTeacherToken: string, rawAdminToken: string) {
+      const userTok = rawTeacherToken.trim()
+      const adminTok = rawAdminToken.trim()
+      if (!userTok || !adminTok) {
+        setApiStatus('error')
+        setApiError('Enter both Demo User and Demo Admin tokens before continuing.')
+        return false
+      }
+      setAuthSubmitting(true)
+      setApiError('')
+      try {
+        const session = await request<UnifiedSessionInfo>('/auth/session', '', {
+          method: 'POST',
+          body: JSON.stringify({
+            teacher_demo_token: userTok,
+            demo_admin_token: adminTok,
+          }),
+        })
+        if (!session.authenticated || !session.permissions.includes('admin')) {
+          throw new Error('Server did not grant a unified Demo User + Admin session.')
+        }
+        setSessionActor(session.actor)
+        setSessionAdminActor(session.admin_actor)
+        setSessionRoleLabel(session.role_label)
+        setSessionPermissions(session.permissions)
+        setAdminToken(adminTok)
+        setAccessToken(userTok)
+        setConnectSeq(seq => seq + 1)
+        return true
+      } catch (error) {
+        setApiStatus('error')
+        setApiError(error instanceof Error ? error.message : 'Authentication failed.')
+        return false
+      } finally {
+        setAuthSubmitting(false)
+      }
     },
     disconnect() {
       setAuto(false)
       setAccessToken('')
       setAdminToken('')
+      setSessionActor('')
+      setSessionAdminActor('')
+      setSessionRoleLabel('')
+      setSessionPermissions([])
+      setAuthSubmitting(false)
       setAuditorKey(null)
       setApiStatus('disconnected')
       setApiError('')
@@ -335,7 +462,7 @@ function useStoreValue() {
       }
       try {
         await action(`/tasks/${encodeURIComponent(task.id)}/approve`, 'POST')
-        setToast('Worksheet release approved')
+        setToast('Task output approved and released')
       } catch {
         return
       }
@@ -353,8 +480,9 @@ function useStoreValue() {
       return action<Agent>(`/agents/${encodeURIComponent(agentId)}/prove-key`, 'POST', proof)
     },
     async runAttack(name: AttackName) {
-      if (!adminToken.trim()) {
-        const message = 'Enter the demo-admin token in the top-right profile menu before running security scenarios.'
+      const attackToken = adminToken.trim() || accessToken.trim()
+      if (!attackToken) {
+        const message = 'Log in with unified Demo User + Admin credentials before running security scenarios.'
         setToast(message)
         throw new Error(message)
       }
@@ -365,7 +493,7 @@ function useStoreValue() {
       }
       try {
         const report = await action<AttackReport>(
-          `/attacks/${pathByName[name]}/run`, 'POST', undefined, adminToken,
+          `/attacks/${pathByName[name]}/run`, 'POST', undefined, attackToken,
         )
         setToast(`${name}: ${report.outcome} · backend scenario`)
         return report

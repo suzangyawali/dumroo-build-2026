@@ -5,7 +5,7 @@ import { ArrowLeft, BriefcaseBusiness } from 'lucide-react'
 export const Card = ({ children, className = '', id }: { children: ReactNode; className?: string; id?: string }) =>
   <section className={`card ${className}`} id={id}>{children}</section>
 
-export type ChipTone = 'soft' | 'solid' | 'line' | 'bad' | 'info' | 'good' | 'warn'
+export type ChipTone = 'soft' | 'solid' | 'line' | 'bad' | 'info' | 'good' | 'warn' | 'square'
 
 export function Chip({ children, tone = 'soft' }: { children: ReactNode; tone?: ChipTone }) {
   return <span className={`chip ${tone}`}>{children}</span>
@@ -21,10 +21,10 @@ export function Page({ title, mobileTitle, back, sub, actions, children }: {
 }) {
   useEffect(() => { document.title = `${title} | AgentTrust`; window.scrollTo(0, 0) }, [title])
   return <>
-    <p className="crumb">Dumroo Hackathon / Local Demo</p>
+    <p className="crumb">AgentTrust · Social Network for AI Agents</p>
     <div className="row between title">
       <h1 className="row">{back && <Link className="mob" to={back} aria-label="Back"><ArrowLeft size={20} /></Link>}<span className="desk">{title}</span><span className="mob">{mobileTitle ?? title}</span></h1>
-      <div className="row">{actions}<span className="row muted workspace"><BriefcaseBusiness size={15} />AgentTrust workspace</span></div>
+      <div className="row">{actions}<span className="row muted workspace"><BriefcaseBusiness size={15} />AgentTrust network</span></div>
     </div>
     {sub && <div className="sub">{sub}</div>}
     {children}
