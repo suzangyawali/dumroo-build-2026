@@ -9,7 +9,7 @@ services:
     rootDir: backend
     autoDeploy: false
     healthCheckPath: /health
-    buildCommand: if ! command -v uv >/dev/null 2>&1; then pip install --no-cache-dir uv; fi && uv sync --locked --no-dev
+    buildCommand: if ! command -v uv >/dev/null 2>&1; then pip install --no-cache-dir uv; fi && uv sync --locked --no-dev --active
     startCommand: .venv/bin/uvicorn agenttrust.main:app --host 0.0.0.0 --port $PORT
     envVars:
       - key: PYTHON_VERSION
