@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 from copy import deepcopy
@@ -12,7 +13,7 @@ from pymongo.errors import DuplicateKeyError
 
 from agenttrust.api import service
 from agenttrust.api.schemas import AgentMessageEnvelope, TaskCreate
-from agenttrust.api.security import canonical_json, utc_now
+from agenttrust.api.security import canonical_json, sign_receipt, utc_now, verify_receipt_signature
 from agenttrust.main import app
 from agenttrust.settings import Settings
 from tests.test_api_security import FakeDatabase as BaseFakeDatabase, auditor_settings
@@ -526,7 +527,8 @@ async def test_terminal_states_reject_all_transitions_and_auth_is_enforced(confi
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=test_app), base_url="http://test") as client:
         assert (await client.get("/api/v1/dashboard")).status_code == 401
-        assert (await client.post("/api/v1/attacks/bad_work/run", headers=teacher_headers)).status_code == 401
+        assert (await client.post("/api/v1/attacks/bad_work/run")).status_code == 401
+        assert (await client.post("/api/v1/internal/receipts/process", headers=teacher_headers)).status_code == 403
 
         for terminal_status in ("FAILED", "COMPLETED", "CANCELLED"):
             tid = f"TASK-TERM-{terminal_status}"
@@ -966,5 +968,784 @@ async def test_mongo_semantics_unique_indexes_and_naive_datetime_isolation():
     dash = await service.dashboard(db)
     assert all(e["time"].endswith("+00:00") for e in dash["events"])
     assert all(e["time"].endswith("+00:00") for e in dash["reputationEvents"])
+
+
+def _build_signed_receipt(settings: Settings, *, task: dict, agent_id: str, skill: str, outcome: str, answers_key: str, answers: list[str]) -> dict:
+    recomputed = [service._solve_question(q) for q in task["questions"]]
+    evidence = {
+        "questions": task["questions"],
+        answers_key: answers,
+        "recomputed": recomputed,
+    }
+    body = {
+        "receipt_id": f"REC-{task['task_id']}-{agent_id}",
+        "task_id": task["task_id"],
+        "agent_id": agent_id,
+        "skill": skill,
+        "outcome": outcome,
+        "checks": {"schema_valid": True, "independent_solution_valid": outcome == "PASS"},
+        "evidence_hash": "sha256:" + hashlib.sha256(canonical_json(evidence)).hexdigest(),
+        "reason": "Independent check.",
+        "auditor_version": "1.0.0",
+        "issued_at": utc_now().isoformat(),
+        "auditor_key_id": settings.auditor_key_id,
+        "auditor_public_key": settings.auditor_public_key,
+    }
+    _, signature = sign_receipt(settings, body)
+    return {**body, "signature": signature}
+
+
+@pytest.mark.asyncio
+async def test_receipt_replay_concurrency_cross_task_and_invalid_signature(configured_app):
+    test_app, database, settings = configured_app
+    await service.initialize_demo_data(database)
+    admin_headers = {"Authorization": f"Bearer {settings.demo_admin_token.get_secret_value()}"}
+
+    task = {
+        "task_id": "TASK-REC-001",
+        "title": "Receipt replay test",
+        "topic": "linear",
+        "difficulty": "Beginner",
+        "count": 1,
+        "types": ["Linear"],
+        "status": "VERIFYING",
+        "paused": False,
+        "cancellation_enforced": False,
+        "reputation_eligible": True,
+        "assignments": {"planner": "Planner-001", "writer": "WRITER-001", "solver": "SOLVER-001"},
+        "questions": ["2*x + 3 = 11"],
+        "answer_key": ["x=4"],
+        "solver_answers": ["x=4"],
+        "created_at": utc_now(),
+        "updated_at": utc_now(),
+    }
+    await database.tasks.insert_one(task)
+    other_task = {**deepcopy(task), "task_id": "TASK-REC-OTHER"}
+    await database.tasks.insert_one(other_task)
+    for t_id in ("TASK-REC-001", "TASK-REC-OTHER"):
+        for ag, role in (("WRITER-001", "Writer"), ("SOLVER-001", "Solver")):
+            await database.task_assignments.insert_one({
+                "task_id": t_id, "agent_id": ag, "role": role, "status": "active",
+            })
+        for art_type, vis, content, val in (
+            ("questions", "solver", {"questions": ["2*x + 3 = 11"]}, ["2*x + 3 = 11"]),
+            ("answer_key", "auditor", {"answers": ["x=4"]}, ["x=4"]),
+            ("solver_output", "auditor", {"answers": ["x=4"]}, ["x=4"]),
+        ):
+            await database.task_artifacts.insert_one({
+                "task_id": t_id,
+                "artifact_type": art_type,
+                "visibility": vis,
+                "content": content,
+                "content_hash": hashlib.sha256(canonical_json(val)).hexdigest(),
+            })
+
+    valid_receipt = _build_signed_receipt(
+        settings, task=task, agent_id="SOLVER-001", skill="algebra_solving",
+        outcome="PASS", answers_key="solver_answers", answers=["x=4"],
+    )
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=test_app), base_url="http://test") as client:
+        # 1. Invalid signature rejected without touching reputation
+        tampered = {**valid_receipt, "outcome": "FAIL"}
+        bad_sig = await client.post("/api/v1/internal/receipts/process", headers=admin_headers, json=tampered)
+        assert bad_sig.status_code == 422
+        assert bad_sig.json()["detail"]["code"] == "INVALID_SIGNATURE"
+        assert database.reputation_events.documents == []
+
+        # 2. Receipt signed for another agent/role not assigned to task is rejected
+        wrong_agent_receipt = _build_signed_receipt(
+            settings, task=task, agent_id="SOLVER-002", skill="algebra_solving",
+            outcome="PASS", answers_key="solver_answers", answers=["x=4"],
+        )
+        wrong_agent = await client.post("/api/v1/internal/receipts/process", headers=admin_headers, json=wrong_agent_receipt)
+        assert wrong_agent.status_code == 422
+        assert wrong_agent.json()["detail"]["code"] == "RECEIPT_ASSIGNMENT_INVALID"
+
+        # 3. Receipt referencing wrong task_id for persisted task is rejected
+        mismatched = {**valid_receipt, "task_id": "TASK-REC-OTHER"}
+        # Re-sign with mismatched task_id vs receipt_id for TASK-REC-001
+        _, mismatched_sig = sign_receipt(settings, mismatched)
+        mismatched_signed = {**mismatched, "signature": mismatched_sig}
+        await database.receipts.insert_one({**mismatched_signed, "receipt_id": "REC-CROSS-TASK", "status": "PENDING_SCORE"})
+        # Tampering receipt_id breaks signature -> 422 INVALID_SIGNATURE
+        cross_res = await client.post("/api/v1/internal/receipts/REC-CROSS-TASK/process", headers=admin_headers)
+        assert cross_res.status_code == 422
+
+        # 4. Concurrent submissions of valid_receipt produce ONLY ONE reputation event
+        r1, r2 = await asyncio.gather(
+            client.post("/api/v1/internal/receipts/process", headers=admin_headers, json=valid_receipt),
+            client.post("/api/v1/internal/receipts/process", headers=admin_headers, json=valid_receipt),
+        )
+        assert r1.status_code == 200 and r2.status_code == 200
+        statuses = {r1.json()["status"], r2.json()["status"]}
+        assert statuses == {"PROCESSED", "ALREADY_PROCESSED"}
+        assert len(database.reputation_events.documents) == 1
+        solver = await database.agents.find_one({"agent_id": "SOLVER-001"})
+        assert solver["passes"] == 1 and solver["fails"] == 0
+
+        # 5. Re-submitting same receipt again returns ALREADY_PROCESSED and does not rewrite processed_at
+        stored_before = (await database.receipts.find_one({"receipt_id": valid_receipt["receipt_id"]}))["processed_at"]
+        dup = await client.post(f"/api/v1/internal/receipts/{valid_receipt['receipt_id']}/process", headers=admin_headers)
+        assert dup.status_code == 200
+        assert dup.json()["status"] == "ALREADY_PROCESSED"
+        assert dup.json()["duplicate"] is True
+        assert dup.json()["reputation_updated"] is False
+        stored_after = (await database.receipts.find_one({"receipt_id": valid_receipt["receipt_id"]}))["processed_at"]
+        assert stored_before == stored_after
+        assert len(database.reputation_events.documents) == 1
+        assert len([e for e in database.audit_events.documents if e["event_type"] == "REPUTATION_EVENT"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_pause_resume_cancel_and_post_cancellation_enforcement(configured_app):
+    test_app, database, settings = configured_app
+    await service.initialize_demo_data(database)
+    teacher_headers = {"Authorization": f"Bearer {settings.teacher_demo_token.get_secret_value()}"}
+    admin_headers = {"Authorization": f"Bearer {settings.demo_admin_token.get_secret_value()}"}
+
+    private = Ed25519PrivateKey.generate()
+    public_b64 = base64.b64encode(
+        private.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+    ).decode("ascii")
+    await database.agents.update_one({"agent_id": "SOLVER-001"}, {"$set": {"public_key": public_b64}})
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=test_app), base_url="http://test") as client:
+        created = await client.post(
+            "/api/v1/tasks", headers=teacher_headers,
+            json={"topic": "linear equations", "difficulty": "Beginner", "count": 1, "types": ["Linear"]},
+        )
+        task_id = created.json()["id"]
+        await client.post(f"/api/v1/tasks/{task_id}/start", headers=teacher_headers)
+        for _ in range(3):  # DISCOVERING -> ASSIGNED -> RUNNING
+            res = await client.post(f"/api/v1/tasks/{task_id}/advance", headers=teacher_headers)
+            assert res.status_code == 200
+        assert res.json()["status"] == "RUNNING"
+
+        # Pause running task
+        paused = await client.patch(f"/api/v1/tasks/{task_id}/pause", headers=teacher_headers, json={"paused": True})
+        assert paused.status_code == 200
+        assert paused.json()["paused"] is True
+
+        # Attempt signed solution while paused -> 409 TASK_PAUSED
+        paused_msg = signed_envelope(
+            private,
+            message_id="MSG-PAUSED-REJECT",
+            sender_id="SOLVER-001",
+            recipient_id="AUDITOR",
+            task_id=task_id,
+            grant_id=f"GRANT-{task_id}-SOLVER",
+            nonce="paused-nonce-00000001",
+            payload={"action": "submit_solution", "answers": ["x=4"]},
+        )
+        paused_submit = await client.post("/api/v1/internal/messages", json=paused_msg.model_dump(mode="json"))
+        assert paused_submit.status_code == 409
+        assert paused_submit.json()["detail"]["code"] == "TASK_PAUSED"
+
+        # Resume task
+        resumed = await client.patch(f"/api/v1/tasks/{task_id}/pause", headers=teacher_headers, json={"paused": False})
+        assert resumed.status_code == 200
+        assert resumed.json()["paused"] is False
+
+        # Cancel running task
+        cancelled = await client.post(f"/api/v1/tasks/{task_id}/cancel", headers=teacher_headers)
+        assert cancelled.status_code == 200
+        assert cancelled.json()["status"] == "CANCELLED"
+        assert cancelled.json()["cancellationEnforced"] is True
+
+        # Repeated cancellation handled safely (409, no duplicate cancel event)
+        cancel_events_before = len([e for e in database.audit_events.documents if e["event_type"] == "TASK_CANCELLED"])
+        cancelled_again = await client.post(f"/api/v1/tasks/{task_id}/cancel", headers=teacher_headers)
+        assert cancelled_again.status_code == 409
+        cancel_events_after = len([e for e in database.audit_events.documents if e["event_type"] == "TASK_CANCELLED"])
+        assert cancel_events_before == cancel_events_after == 1
+
+        # Submit result after cancellation -> 409 TASK_CANCELLED
+        after_cancel_msg = signed_envelope(
+            private,
+            message_id="MSG-CANCELLED-REJECT",
+            sender_id="SOLVER-001",
+            recipient_id="AUDITOR",
+            task_id=task_id,
+            grant_id=f"GRANT-{task_id}-SOLVER",
+            nonce="cancelled-nonce-00001",
+            payload={"action": "submit_solution", "answers": ["x=4"]},
+        )
+        cancel_submit = await client.post("/api/v1/internal/messages", json=after_cancel_msg.model_dump(mode="json"))
+        assert cancel_submit.status_code == 409
+        assert cancel_submit.json()["detail"]["code"] == "TASK_CANCELLED"
+
+        # Attempt to release cancelled task -> 409 RELEASE_NOT_ALLOWED
+        approve_cancelled = await client.post(f"/api/v1/tasks/{task_id}/approve", headers=teacher_headers)
+        assert approve_cancelled.status_code == 409
+
+        # Attempt to process a signed receipt for the cancelled task -> 409 TASK_NOT_ELIGIBLE, 0 reputation events
+        task_doc = await database.tasks.find_one({"task_id": task_id})
+        forged_after_cancel = _build_signed_receipt(
+            settings, task={**task_doc, "solver_answers": ["x=4"]}, agent_id="SOLVER-001",
+            skill="algebra_solving", outcome="PASS", answers_key="solver_answers", answers=["x=4"],
+        )
+        receipt_cancel = await client.post("/api/v1/internal/receipts/process", headers=admin_headers, json=forged_after_cancel)
+        assert receipt_cancel.status_code == 409
+        assert receipt_cancel.json()["detail"]["code"] == "TASK_NOT_ELIGIBLE"
+        assert database.reputation_events.documents == []
+
+
+@pytest.mark.asyncio
+async def test_deliberate_wrong_solver_answer_rejects_and_attributes_failure_only_to_solver(configured_app):
+    test_app, database, settings = configured_app
+    await service.initialize_demo_data(database)
+    teacher_headers = {"Authorization": f"Bearer {settings.teacher_demo_token.get_secret_value()}"}
+
+    private = Ed25519PrivateKey.generate()
+    public_b64 = base64.b64encode(
+        private.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+    ).decode("ascii")
+    await database.agents.update_one({"agent_id": "SOLVER-001"}, {"$set": {"public_key": public_b64}})
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=test_app), base_url="http://test") as client:
+        created = await client.post(
+            "/api/v1/tasks", headers=teacher_headers,
+            json={"topic": "intermediate algebra", "difficulty": "Intermediate", "count": 2, "types": ["Linear", "Quadratic"]},
+        )
+        task_id = created.json()["id"]
+        await client.post(f"/api/v1/tasks/{task_id}/start", headers=teacher_headers)
+        for _ in range(3):  # DISCOVERING -> ASSIGNED -> RUNNING
+            await client.post(f"/api/v1/tasks/{task_id}/advance", headers=teacher_headers)
+
+        # Solver reads question-only artifact via signed broker message (never receives answer key)
+        read_msg = signed_envelope(
+            private,
+            message_id="MSG-READ-Q-ONLY",
+            sender_id="SOLVER-001",
+            recipient_id="SOLVER-001",
+            task_id=task_id,
+            grant_id=f"GRANT-{task_id}-SOLVER",
+            nonce="read-nonce-000000001",
+            payload={"action": "read_assigned_questions"},
+        )
+        read_res = await client.post("/api/v1/internal/messages", json=read_msg.model_dump(mode="json"))
+        assert read_res.status_code == 200
+        questions = read_res.json()["payload"]["questions"]
+        assert "answer_key" not in read_res.json()["payload"]
+
+        # Verify Intermediate difficulty generated roots in 10..25
+        for q in questions:
+            roots = [int(v) for v in service.re.findall(r"x=(-?\d+)", service._solve_question(q))]
+            assert all(10 <= r <= 25 for r in roots)
+
+        # Solver submits Q1 correct, Q2 deliberately wrong
+        correct_q1 = service._solve_question(questions[0])
+        submit_msg = signed_envelope(
+            private,
+            message_id="MSG-WRONG-ANS",
+            sender_id="SOLVER-001",
+            recipient_id="AUDITOR",
+            task_id=task_id,
+            grant_id=f"GRANT-{task_id}-SOLVER",
+            nonce="submit-nonce-0000001",
+            payload={"action": "submit_solution", "answers": [correct_q1, "x=999, x=1000"]},
+        )
+        sub_res = await client.post("/api/v1/internal/messages", json=submit_msg.model_dump(mode="json"))
+        assert sub_res.status_code == 200
+
+        # Advance VERIFYING -> FAILED
+        audited = await client.post(f"/api/v1/tasks/{task_id}/advance", headers=teacher_headers)
+        assert audited.status_code == 200
+        body = audited.json()
+        assert body["status"] == "FAILED"
+        assert body["verification"] == "FAIL"
+        assert body["verificationResults"][0]["status"] == "PASS"
+        assert body["verificationResults"][1]["status"] == "FAIL"
+        assert body["verificationResults"][1]["reason"] == "SOLUTION_SET_MISMATCH"
+        assert body["verificationResults"][1]["writerStatus"] == "PASS"
+
+        # Writer passed; Solver failed -> attributed accurately
+        writer = await database.agents.find_one({"agent_id": "WRITER-001"})
+        solver = await database.agents.find_one({"agent_id": "SOLVER-001"})
+        assert writer["passes"] == 1 and writer["fails"] == 0
+        assert solver["passes"] == 0 and solver["fails"] == 1
+
+        # Approval blocked on failed task
+        approve_fail = await client.post(f"/api/v1/tasks/{task_id}/approve", headers=teacher_headers)
+        assert approve_fail.status_code == 409
+
+        # Review submitted before completion (FAILED) is rejected
+        rev_failed = await client.post("/api/v1/reviews", headers=teacher_headers, json={
+            "reviewer_agent_id": "WRITER-001",
+            "target_agent_id": "SOLVER-001",
+            "task_id": task_id,
+            "receipt_id": f"REC-{task_id}-SOLVER-001",
+            "text": "Review on failed task.",
+        })
+        assert rev_failed.json()["status"] == "REJECTED"
+        assert rev_failed.json()["reason"] == "REVIEW_NOT_ELIGIBLE"
+
+
+@pytest.mark.asyncio
+async def test_task_type_aware_discovery_planner_selection_and_dashboard_artifacts(configured_app):
+    test_app, database, settings = configured_app
+    await service.initialize_demo_data(database)
+    teacher_headers = {"Authorization": f"Bearer {settings.teacher_demo_token.get_secret_value()}"}
+
+    # Add a Linear-only solver with higher score than SOLVER-001 and a second higher-ranked Planner
+    await database.agents.insert_one({
+        "agent_id": "SOLVER-LINEAR-PRO",
+        "owner_id": "OWNER-LIN",
+        "display_name": "Linear Specialist",
+        "capabilities": ["algebra_solving", "linear"],
+        "permissions": ["read_assigned_questions", "submit_solution"],
+        "public_key": base64.b64encode(b"l" * 32).decode("ascii"),
+        "key_id": "lin-key-00000001",
+        "key_status": "active",
+        "status": "available",
+        "skill": "algebra_solving",
+        "passes": 5,
+        "fails": 0,
+        "verified_tasks": [],
+    })
+    await database.agents.insert_one({
+        "agent_id": "PLANNER-PRO",
+        "owner_id": "OWNER-PLN",
+        "display_name": "Lead Planner",
+        "capabilities": ["task_planning", "agent_discovery"],
+        "permissions": ["read_task", "discover_agents"],
+        "public_key": base64.b64encode(b"p" * 32).decode("ascii"),
+        "key_id": "pln-key-00000001",
+        "key_status": "active",
+        "status": "available",
+        "skill": "planning",
+        "passes": 3,
+        "fails": 0,
+        "verified_tasks": [],
+    })
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=test_app), base_url="http://test") as client:
+        # Linear-only task matches SOLVER-LINEAR-PRO even though it lacks 'quadratic'
+        created = await client.post(
+            "/api/v1/tasks", headers=teacher_headers,
+            json={"topic": "linear practice", "difficulty": "Beginner", "count": 2, "types": ["Linear"]},
+        )
+        assert created.status_code == 201
+        task_id = created.json()["id"]
+        for _ in range(5):
+            step = await client.post(f"/api/v1/tasks/{task_id}/advance", headers=teacher_headers)
+            assert step.status_code == 200
+        final_view = step.json()
+        assert final_view["plan"] is not None
+        assert final_view["assignments"]["planner"] == "PLANNER-PRO"
+        assert final_view["assignments"]["solver"] == "SOLVER-LINEAR-PRO"
+        assert isinstance(final_view["discoverySnapshot"], list)
+
+        receipts_res = await client.get(f"/api/v1/tasks/{task_id}/receipts", headers=teacher_headers)
+        assert receipts_res.status_code == 200
+        assert len(receipts_res.json()["items"]) == 2
+
+        dash = (await client.get("/api/v1/dashboard", headers=teacher_headers)).json()
+        assert len(dash["taskReceipts"]) == 2
+        assert len(dash["taskAssignments"]) == 3
+        assert {item["role"] for item in dash["taskAssignments"]} == {"Planner", "Writer", "Solver"}
+        assert any(o["id"] == "TEACHER-001" for o in dash["owners"])
+        solver_profile = next(a for a in dash["agents"] if a["id"] == "SOLVER-LINEAR-PRO")
+        assert solver_profile["skillReputation"]["algebra_solving"]["passes"] == 1
+        assert all(m["channel"] == "backend-orchestration" for m in dash["messages"])
+        assert all(not m["nonce"].startswith("mock-") for m in dash["messages"])
+
+
+@pytest.mark.asyncio
+async def test_revoked_grant_and_disallowed_action_log_rejections(configured_app):
+    test_app, database, settings = configured_app
+    await service.initialize_demo_data(database)
+    private = Ed25519PrivateKey.generate()
+    public_b64 = base64.b64encode(
+        private.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+    ).decode("ascii")
+    await database.agents.update_one({"agent_id": "SOLVER-001"}, {"$set": {"public_key": public_b64}})
+    await database.tasks.insert_one({
+        "task_id": "TASK-GRANT-TEST",
+        "title": "Grant test",
+        "topic": "linear",
+        "difficulty": "Beginner",
+        "count": 1,
+        "types": ["Linear"],
+        "status": "RUNNING",
+        "paused": False,
+        "cancellation_enforced": False,
+        "assignments": {"planner": "Planner-001", "writer": "WRITER-001", "solver": "SOLVER-001"},
+        "questions": ["2*x + 3 = 11"],
+        "answer_key": ["x=4"],
+        "solver_answers": [],
+        "created_at": utc_now(),
+        "updated_at": utc_now(),
+    })
+    await database.tasks.insert_one({
+        "task_id": "TASK-GRANT-ACTIVE",
+        "title": "Active grant test",
+        "topic": "linear",
+        "difficulty": "Beginner",
+        "count": 1,
+        "types": ["Linear"],
+        "status": "RUNNING",
+        "paused": False,
+        "cancellation_enforced": False,
+        "assignments": {"planner": "Planner-001", "writer": "WRITER-001", "solver": "SOLVER-001"},
+        "questions": ["2*x + 3 = 11"],
+        "answer_key": ["x=4"],
+        "solver_answers": [],
+        "created_at": utc_now(),
+        "updated_at": utc_now(),
+    })
+    await database.task_assignments.insert_one({
+        "task_id": "TASK-GRANT-TEST",
+        "agent_id": "SOLVER-001",
+        "role": "Solver",
+        "grant_id": "GRANT-REVOKED-01",
+        "allowed_actions": ["read_assigned_questions"],
+        "status": "revoked",
+        "expires_at": utc_now() + timedelta(minutes=5),
+    })
+    await database.task_assignments.insert_one({
+        "task_id": "TASK-GRANT-ACTIVE",
+        "agent_id": "SOLVER-001",
+        "role": "Solver",
+        "grant_id": "GRANT-ACTIVE-01",
+        "allowed_actions": ["read_assigned_questions"],
+        "status": "active",
+        "expires_at": utc_now() + timedelta(minutes=5),
+    })
+
+    revoked_msg = signed_envelope(
+        private,
+        message_id="MSG-REV-GRANT-01",
+        sender_id="SOLVER-001",
+        recipient_id="SOLVER-001",
+        task_id="TASK-GRANT-TEST",
+        grant_id="GRANT-REVOKED-01",
+        nonce="revoked-nonce-00000001",
+        payload={"action": "read_assigned_questions"},
+    )
+    denied_msg = signed_envelope(
+        private,
+        message_id="MSG-DENIED-ACT-01",
+        sender_id="SOLVER-001",
+        recipient_id="AUDITOR",
+        task_id="TASK-GRANT-ACTIVE",
+        grant_id="GRANT-ACTIVE-01",
+        nonce="denied-nonce-000000001",
+        payload={"action": "submit_solution", "answers": ["x=4"]},
+    )
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=test_app), base_url="http://test") as client:
+        rev_res = await client.post("/api/v1/internal/messages", json=revoked_msg.model_dump(mode="json"))
+        assert rev_res.status_code == 403
+        assert rev_res.json()["detail"]["code"] == "GRANT_REVOKED"
+
+        den_res = await client.post("/api/v1/internal/messages", json=denied_msg.model_dump(mode="json"))
+        assert den_res.status_code == 403
+        assert den_res.json()["detail"]["code"] == "ACCESS_DENIED"
+
+    reasons = [e.get("reason") for e in database.audit_events.documents if e["event_type"] == "MESSAGE_REJECTED"]
+    assert "GRANT_REVOKED" in reasons
+    assert "ACCESS_DENIED" in reasons
+
+
+@pytest.mark.asyncio
+async def test_demo_tokens_must_be_distinct(configured_app):
+    with pytest.raises(ValueError, match="distinct"):
+        Settings(
+            _env_file=None,
+            mongodb_uri="mongodb://localhost:27017",
+            teacher_demo_token="identical-secret-token-value",
+            demo_admin_token="identical-secret-token-value",
+        )
+
+    test_app, database, settings = configured_app
+    await service.initialize_demo_data(database)
+    settings.expose_demo_credentials = True
+    settings.demo_admin_token = settings.teacher_demo_token
+    headers = {"Authorization": f"Bearer {settings.teacher_demo_token.get_secret_value()}"}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=test_app), base_url="http://test") as client:
+        assert (await client.get("/api/v1/auth/session", headers=headers)).status_code == 503
+        assert (await client.post("/api/v1/internal/receipts/process", headers=headers)).status_code == 503
+        assert (await client.get("/api/v1/demo/credentials")).status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_demo_credentials_endpoint_is_opt_in_and_never_leaks_secrets(configured_app):
+    test_app, database, settings = configured_app
+    await service.initialize_demo_data(database)
+    settings.groq_api_key = settings.auditor_private_key  # simulate configured production secret
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=test_app), base_url="http://test") as client:
+        health_off = await client.get("/health")
+        assert health_off.status_code == 200
+        assert health_off.json()["demo_credentials_exposed"] is False
+
+        disabled_res = await client.get("/api/v1/demo/credentials")
+        assert disabled_res.status_code == 404
+        assert disabled_res.headers.get("cache-control") == "no-store"
+        assert disabled_res.json()["detail"]["code"] == "DEMO_CREDENTIALS_DISABLED"
+
+        settings.expose_demo_credentials = True
+        health_on = await client.get("/health")
+        assert health_on.status_code == 200
+        assert health_on.json()["demo_credentials_exposed"] is True
+
+        enabled_res = await client.get("/api/v1/demo/credentials")
+        assert enabled_res.status_code == 200
+        assert enabled_res.headers.get("cache-control") == "no-store"
+        body = enabled_res.json()
+        assert body == {
+            "enabled": True,
+            "teacher_demo_token": settings.teacher_demo_token.get_secret_value(),
+            "demo_admin_token": settings.demo_admin_token.get_secret_value(),
+        }
+        serialized = enabled_res.text
+        assert settings.groq_api_key.get_secret_value() not in serialized
+        assert settings.auditor_private_key.get_secret_value() not in serialized
+        assert settings.mongodb_uri.get_secret_value() not in serialized
+        for key in ("groq_api_key", "auditor_private_key", "mongodb_uri", "private_key"):
+            assert key not in body
+
+
+@pytest.mark.asyncio
+async def test_unified_two_role_authorization_hierarchy_and_shared_network(configured_app):
+    test_app, database, settings = configured_app
+    await service.initialize_demo_data(database)
+    demo_user_headers = {"Authorization": f"Bearer {settings.teacher_demo_token.get_secret_value()}"}
+    demo_admin_headers = {"Authorization": f"Bearer {settings.demo_admin_token.get_secret_value()}"}
+    invalid_headers = {"Authorization": "Bearer wrong-token-value"}
+
+    async def prove_registered_agent(client: httpx.AsyncClient, headers: dict[str, str], agent_id: str, owner_id: str) -> None:
+        reg = await client.post(
+            "/api/v1/agents/register",
+            headers=headers,
+            json={
+                "id": agent_id,
+                "name": f"Agent {agent_id}",
+                "owner": owner_id,
+                "capabilities": ["algebra_solving", "linear_equations"],
+                "permissions": ["read_assigned_questions", "submit_solution"],
+            },
+        )
+        assert reg.status_code == 201
+        challenge = await client.post(f"/api/v1/agents/{agent_id}/key-challenge", headers=headers)
+        assert challenge.status_code == 200
+        private_key = Ed25519PrivateKey.generate()
+        public_bytes = private_key.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+        proof_res = await client.post(
+            f"/api/v1/agents/{agent_id}/prove-key",
+            headers=headers,
+            json={
+                "challenge_id": challenge.json()["challenge_id"],
+                "key_id": hashlib.sha256(public_bytes).hexdigest()[:16],
+                "public_key": base64.b64encode(public_bytes).decode("ascii"),
+                "signature": base64.b64encode(
+                    private_key.sign(challenge.json()["challenge"].encode("utf-8"))
+                ).decode("ascii"),
+            },
+        )
+        assert proof_res.status_code == 200
+        assert proof_res.json()["keyStatus"] == "Active"
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=test_app), base_url="http://test") as client:
+        # Unauthenticated and invalid tokens are rejected with 401 across all protected routes.
+        for bad_headers in (None, invalid_headers):
+            kwargs = {"headers": bad_headers} if bad_headers else {}
+            assert (await client.get("/api/v1/auth/session", **kwargs)).status_code == 401
+            assert (await client.get("/api/v1/dashboard", **kwargs)).status_code == 401
+            assert (await client.post("/api/v1/tasks", json={"topic": "algebra", "difficulty": "Beginner", "count": 1, "types": ["Linear"]}, **kwargs)).status_code == 401
+            assert (await client.post("/api/v1/attacks/impersonation/run", **kwargs)).status_code == 401
+            assert (await client.post("/api/v1/internal/receipts/process", **kwargs)).status_code == 401
+
+        # 1. Demo User session, reads, agent registration, full lifecycle, reviews, attacks, and admin 403 boundary.
+        user_session = await client.get("/api/v1/auth/session", headers=demo_user_headers)
+        assert user_session.status_code == 200
+        assert user_session.json() == {
+            "actor": "TEACHER-001",
+            "role": "demo_user",
+            "role_label": "Demo User",
+            "permissions": ["read", "tasks", "attacks"],
+        }
+
+        await prove_registered_agent(client, demo_user_headers, "USER-SOLVER-01", "TEACHER-001")
+
+        user_task = await client.post(
+            "/api/v1/tasks",
+            headers=demo_user_headers,
+            json={"topic": "demo user shared task", "difficulty": "Beginner", "count": 1, "types": ["Linear"]},
+        )
+        assert user_task.status_code == 201
+        user_tid = user_task.json()["id"]
+        assert user_task.json()["issuerId"] == "TEACHER-001"
+        assert (await client.post(f"/api/v1/tasks/{user_tid}/start", headers=demo_user_headers)).status_code == 200
+        for _ in range(5):
+            step = await client.post(f"/api/v1/tasks/{user_tid}/advance", headers=demo_user_headers)
+            assert step.status_code == 200
+            if step.json()["status"] == "AWAITING_APPROVAL":
+                break
+        assert (await client.post(f"/api/v1/tasks/{user_tid}/approve", headers=demo_user_headers)).status_code == 200
+
+        pause_task = await client.post(
+            "/api/v1/tasks",
+            headers=demo_user_headers,
+            json={"topic": "demo user pause cancel", "difficulty": "Beginner", "count": 1, "types": ["Linear"]},
+        )
+        pause_tid = pause_task.json()["id"]
+        assert (await client.patch(f"/api/v1/tasks/{pause_tid}/pause", headers=demo_user_headers, json={"paused": True})).status_code == 200
+        assert (await client.patch(f"/api/v1/tasks/{pause_tid}/pause", headers=demo_user_headers, json={"paused": False})).status_code == 200
+        assert (await client.post(f"/api/v1/tasks/{pause_tid}/cancel", headers=demo_user_headers)).status_code == 200
+
+        user_receipts = (await client.get(f"/api/v1/tasks/{user_tid}/receipts", headers=demo_user_headers)).json()["items"]
+        solver_receipt = next(item for item in user_receipts if item["agent_id"] != "WRITER-001")
+        review_res = await client.post(
+            "/api/v1/reviews",
+            headers=demo_user_headers,
+            json={
+                "reviewer_agent_id": "Planner-001",
+                "target_agent_id": solver_receipt["agent_id"],
+                "task_id": user_tid,
+                "receipt_id": solver_receipt["receipt_id"],
+                "text": "Verified collaboration partner.",
+            },
+        )
+        assert review_res.status_code == 201
+        assert review_res.json()["status"] == "RECORDED"
+        assert review_res.json()["reason"] == "REVIEW_RECORDED"
+
+        for scenario in ("impersonation", "fake_reviews", "bad_work"):
+            assert (await client.post(f"/api/v1/attacks/{scenario}/run", headers=demo_user_headers)).status_code == 200
+
+        assert (await client.post("/api/v1/internal/receipts/process", headers=demo_user_headers)).status_code == 403
+        assert (await client.post("/api/v1/internal/receipts/REC-MISSING/process", headers=demo_user_headers)).status_code == 403
+        assert (await client.post(f"/api/v1/internal/audit/{user_tid}", headers=demo_user_headers)).status_code == 403
+
+        # 2. Demo Admin sees the exact same unified network/dashboard/tasks and inherits every Demo User permission.
+        admin_session = await client.get("/api/v1/auth/session", headers=demo_admin_headers)
+        assert admin_session.status_code == 200
+        assert admin_session.json() == {
+            "actor": "DEMO-ADMIN",
+            "role": "demo_admin",
+            "role_label": "Demo Admin",
+            "permissions": ["read", "tasks", "attacks", "admin"],
+        }
+
+        user_dash = (await client.get("/api/v1/dashboard", headers=demo_user_headers)).json()
+        admin_dash = (await client.get("/api/v1/dashboard", headers=demo_admin_headers)).json()
+        assert admin_dash["task"]["id"] == user_dash["task"]["id"]
+        assert [a["id"] for a in admin_dash["agents"]] == [a["id"] for a in user_dash["agents"]]
+        assert len(admin_dash["events"]) == len(user_dash["events"])
+        assert [r["id"] for r in admin_dash["attackReports"]] == [r["id"] for r in user_dash["attackReports"]]
+
+        # Cross-role visibility on the task and receipts created by Demo User.
+        for path in (
+            "/api/v1/agents",
+            "/api/v1/agents/USER-SOLVER-01",
+            "/api/v1/agents/WRITER-001/reputation",
+            "/api/v1/agents/WRITER-001/reputation/history",
+            "/api/v1/agents/SOLVER-001/reviews",
+            f"/api/v1/tasks/{user_tid}",
+            f"/api/v1/tasks/{user_tid}/assignments",
+            f"/api/v1/tasks/{user_tid}/receipts",
+            f"/api/v1/tasks/{user_tid}/events",
+        ):
+            assert (await client.get(path, headers=demo_admin_headers)).status_code == 200
+
+        # Demo Admin can also create and advance a task up to VERIFYING, then trigger internal admin audit & receipt endpoints.
+        await prove_registered_agent(client, demo_admin_headers, "ADMIN-SOLVER-01", "DEMO-ADMIN")
+        admin_task = await client.post(
+            "/api/v1/tasks",
+            headers=demo_admin_headers,
+            json={"topic": "admin unified task", "difficulty": "Beginner", "count": 1, "types": ["Linear"]},
+        )
+        assert admin_task.status_code == 201
+        admin_tid = admin_task.json()["id"]
+        assert admin_task.json()["issuerId"] == "DEMO-ADMIN"
+        assert (await client.post(f"/api/v1/tasks/{admin_tid}/start", headers=demo_admin_headers)).status_code == 200
+        for _ in range(4):
+            step = await client.post(f"/api/v1/tasks/{admin_tid}/advance", headers=demo_admin_headers)
+            assert step.status_code == 200
+            if step.json()["status"] == "VERIFYING":
+                break
+        assert (await client.post(f"/api/v1/internal/audit/{admin_tid}", headers=demo_admin_headers)).status_code == 200
+        assert (await client.post(f"/api/v1/tasks/{admin_tid}/approve", headers=demo_admin_headers)).status_code == 200
+
+        # Demo User sees the Demo Admin's task on the same unified dashboard!
+        shared_user_dash = (await client.get("/api/v1/dashboard", headers=demo_user_headers)).json()
+        assert shared_user_dash["task"]["id"] == admin_tid
+        assert shared_user_dash["task"]["issuerId"] == "DEMO-ADMIN"
+
+        # Demo Admin retains full attack execution plus internal receipt processing endpoints.
+        for scenario in ("impersonation", "fake_reviews", "bad_work"):
+            assert (await client.post(f"/api/v1/attacks/{scenario}/run", headers=demo_admin_headers)).status_code == 200
+        assert (await client.post("/api/v1/internal/receipts/process", headers=demo_admin_headers)).status_code == 200
+        receipt_id = (await client.get(f"/api/v1/tasks/{admin_tid}/receipts", headers=demo_admin_headers)).json()["items"][0]["receipt_id"]
+        single_proc = await client.post(f"/api/v1/internal/receipts/{receipt_id}/process", headers=demo_admin_headers)
+        assert single_proc.status_code == 200
+        assert single_proc.json()["duplicate"] is True
+
+        # Token configuration 503 check when both tokens are unset.
+        settings.teacher_demo_token = None
+        settings.demo_admin_token = None
+        assert (await client.get("/api/v1/auth/session")).status_code == 503
+        assert (await client.post("/api/v1/internal/receipts/process")).status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_unified_dual_token_session_endpoint_validates_both_credentials(configured_app):
+    test_app, database, settings = configured_app
+    await service.initialize_demo_data(database)
+    teacher_tok = settings.teacher_demo_token.get_secret_value()
+    admin_tok = settings.demo_admin_token.get_secret_value()
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=test_app), base_url="http://test") as client:
+        # Reject invalid, missing, empty, or swapped credentials with 401.
+        for payload in (
+            {"teacher_demo_token": "wrong", "demo_admin_token": admin_tok},
+            {"teacher_demo_token": teacher_tok, "demo_admin_token": "wrong"},
+            {"teacher_demo_token": admin_tok, "demo_admin_token": teacher_tok},
+            {"teacher_demo_token": admin_tok, "demo_admin_token": admin_tok},
+            {"teacher_demo_token": "", "demo_admin_token": admin_tok},
+        ):
+            bad_res = await client.post("/api/v1/auth/session", json=payload)
+            assert bad_res.status_code == 401
+
+        ok_res = await client.post(
+            "/api/v1/auth/session",
+            json={"teacher_demo_token": teacher_tok, "demo_admin_token": admin_tok},
+        )
+        assert ok_res.status_code == 200
+        assert ok_res.headers.get("cache-control") == "no-store"
+        assert ok_res.json() == {
+            "authenticated": True,
+            "actor": "TEACHER-001",
+            "admin_actor": "DEMO-ADMIN",
+            "role": "demo_user_and_admin",
+            "role_label": "Demo User + Admin",
+            "permissions": ["read", "tasks", "attacks", "admin"],
+        }
+        assert teacher_tok not in ok_res.text
+        assert admin_tok not in ok_res.text
+
+        settings.demo_admin_token = settings.teacher_demo_token
+        assert (
+            await client.post(
+                "/api/v1/auth/session",
+                json={"teacher_demo_token": teacher_tok, "demo_admin_token": teacher_tok},
+            )
+        ).status_code == 503
 
 

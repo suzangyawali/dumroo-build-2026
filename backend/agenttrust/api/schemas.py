@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, model_validator
 from typing_extensions import Annotated
 
 TaskStatus = Literal[
@@ -65,6 +65,11 @@ class AgentMessageEnvelope(APIModel):
         if self.issued_at.tzinfo is None or self.expires_at.tzinfo is None:
             raise ValueError("Message timestamps must include a timezone.")
         return self
+
+
+class UnifiedSessionRequest(APIModel):
+    teacher_demo_token: SecretStr
+    demo_admin_token: SecretStr
 
 
 class ReviewCreate(APIModel):

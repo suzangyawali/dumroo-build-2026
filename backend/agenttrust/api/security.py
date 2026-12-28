@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import SecretStr
 
 from agenttrust.settings import Settings
 
@@ -119,6 +120,9 @@ def verify_receipt_signature(receipt: dict[str, object], settings: Settings) -> 
     trusted_key = load_auditor_public_key(settings)
     trusted_key_id = auditor_key_id(settings)
     try:
+        issued_at = datetime.fromisoformat(str(receipt["issued_at"]))
+        if issued_at.tzinfo is None:
+            return False
         if not hmac.compare_digest(
             str(receipt["auditor_public_key"]),
             encoded_public_key(trusted_key),
@@ -136,45 +140,127 @@ def verify_receipt_signature(receipt: dict[str, object], settings: Settings) -> 
     return True
 
 
-async def require_teacher(
+def _matches_secret(candidate: str, expected: SecretStr | None) -> bool:
+    if expected is None:
+        return False
+    secret_value = expected.get_secret_value()
+    return bool(secret_value) and hmac.compare_digest(candidate, secret_value)
+
+
+def ensure_distinct_demo_tokens(settings: Settings) -> None:
+    teacher_expected = settings.teacher_demo_token
+    admin_expected = settings.demo_admin_token
+    if (
+        teacher_expected is not None
+        and admin_expected is not None
+        and teacher_expected.get_secret_value()
+        and hmac.compare_digest(
+            teacher_expected.get_secret_value(),
+            admin_expected.get_secret_value(),
+        )
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "DEMO_TOKENS_NOT_DISTINCT",
+                "message": "TEACHER_DEMO_TOKEN and DEMO_ADMIN_TOKEN must be distinct.",
+            },
+        )
+
+
+async def require_demo_user(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
 ) -> str:
+    """Validate Demo User or inheriting Demo Admin bearer credentials."""
     settings: Settings = request.app.state.settings
-    expected = settings.teacher_demo_token
-    if expected is None:
+    ensure_distinct_demo_tokens(settings)
+    teacher_expected = settings.teacher_demo_token
+    admin_expected = settings.demo_admin_token
+    if teacher_expected is None and admin_expected is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={"code": "TEACHER_TOKEN_NOT_CONFIGURED", "message": "Configure TEACHER_DEMO_TOKEN on the backend."},
+            detail={
+                "code": "DEMO_TOKEN_NOT_CONFIGURED",
+                "message": "Configure TEACHER_DEMO_TOKEN or DEMO_ADMIN_TOKEN on the backend.",
+            },
         )
-    if credentials is None or not hmac.compare_digest(
-        credentials.credentials, expected.get_secret_value()
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail={"code": "UNAUTHORIZED", "message": "A valid teacher bearer token is required."},
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    return "TEACHER-001"
+    if credentials is not None:
+        if _matches_secret(credentials.credentials, admin_expected):
+            return "DEMO-ADMIN"
+        if _matches_secret(credentials.credentials, teacher_expected):
+            return "TEACHER-001"
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail={"code": "UNAUTHORIZED", "message": "A valid demo user or demo-admin bearer token is required."},
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+require_teacher = require_demo_user
 
 
 async def require_demo_admin(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
 ) -> str:
+    """Require Demo Admin credentials for privileged internal operations."""
     settings: Settings = request.app.state.settings
+    ensure_distinct_demo_tokens(settings)
     expected = settings.demo_admin_token
     if expected is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={"code": "DEMO_ADMIN_TOKEN_NOT_CONFIGURED", "message": "Configure DEMO_ADMIN_TOKEN on the backend."},
         )
-    if credentials is None or not hmac.compare_digest(
-        credentials.credentials, expected.get_secret_value()
-    ):
+    if credentials is not None:
+        if _matches_secret(credentials.credentials, expected):
+            return "DEMO-ADMIN"
+        if _matches_secret(credentials.credentials, settings.teacher_demo_token):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "FORBIDDEN",
+                    "message": "Demo Admin role is required for internal administrative operations.",
+                },
+            )
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail={"code": "UNAUTHORIZED", "message": "A valid demo-admin bearer token is required."},
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def validate_unified_demo_session(
+    settings: Settings,
+    teacher_candidate: str,
+    admin_candidate: str,
+) -> dict[str, object]:
+    """Validate both Demo User and Demo Admin tokens server-side in constant time."""
+    ensure_distinct_demo_tokens(settings)
+    if settings.teacher_demo_token is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "TEACHER_TOKEN_NOT_CONFIGURED", "message": "Configure TEACHER_DEMO_TOKEN on the backend."},
+        )
+    if settings.demo_admin_token is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "DEMO_ADMIN_TOKEN_NOT_CONFIGURED", "message": "Configure DEMO_ADMIN_TOKEN on the backend."},
+        )
+    teacher_ok = _matches_secret(teacher_candidate, settings.teacher_demo_token)
+    admin_ok = _matches_secret(admin_candidate, settings.demo_admin_token)
+    if not (teacher_ok and admin_ok):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail={"code": "UNAUTHORIZED", "message": "A valid demo-admin bearer token is required."},
+            detail={"code": "UNAUTHORIZED", "message": "Valid Demo User and Demo Admin tokens are both required."},
             headers={"WWW-Authenticate": "Bearer"},
         )
-    return "DEMO-ADMIN"
+    return {
+        "authenticated": True,
+        "actor": "TEACHER-001",
+        "admin_actor": "DEMO-ADMIN",
+        "role": "demo_user_and_admin",
+        "role_label": "Demo User + Admin",
+        "permissions": ["read", "tasks", "attacks", "admin"],
+    }

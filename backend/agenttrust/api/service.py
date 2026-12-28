@@ -84,7 +84,18 @@ async def initialize_demo_data(database: AsyncDatabase) -> None:
         {"owner_id": "TEACHER-001"},
         {"$setOnInsert": {
             "owner_id": "TEACHER-001",
-            "display_name": "Demo Teacher",
+            "display_name": "Network Operator",
+            "status": "active",
+            "issuer_approval": True,
+            "created_at": utc_now(),
+        }},
+        upsert=True,
+    )
+    await database.owners.update_one(
+        {"owner_id": "DEMO-ADMIN"},
+        {"$setOnInsert": {
+            "owner_id": "DEMO-ADMIN",
+            "display_name": "Demo Admin",
             "status": "active",
             "issuer_approval": True,
             "created_at": utc_now(),
@@ -188,12 +199,29 @@ def _is_synthetic_task(task: dict[str, Any] | None) -> bool:
     return bool(task.get("synthetic")) or str(task.get("task_id", "")).startswith("TASK-SEC-")
 
 
-def _agent_view(agent: dict[str, Any]) -> dict[str, Any]:
+def _agent_view(
+    agent: dict[str, Any],
+    *,
+    owner_names: dict[str, str] | None = None,
+    skill_stats: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    primary_skill = agent.get("skill", "general")
+    passes = agent.get("passes", 0)
+    fails = agent.get("fails", 0)
+    stats = dict(skill_stats or {})
+    if primary_skill not in stats:
+        stats[primary_skill] = {
+            "passes": passes,
+            "fails": fails,
+            "score": _score(passes, fails),
+        }
     return {
         "id": agent["agent_id"],
         "name": agent["display_name"],
         "owner": agent["owner_id"],
+        "ownerName": (owner_names or {}).get(agent["owner_id"], agent["owner_id"]),
         "keyId": agent.get("key_id", ""),
+        "publicKey": agent.get("public_key") or "",
         "keyStatus": agent.get("key_status", "Pending").title(),
         "availability": {
             "available": "Available",
@@ -203,10 +231,11 @@ def _agent_view(agent: dict[str, Any]) -> dict[str, Any]:
         }.get(agent.get("status", "pending"), "Unavailable"),
         "capabilities": agent.get("capabilities", []),
         "permissions": agent.get("permissions", []),
-        "skill": agent.get("skill", "general"),
-        "passes": agent.get("passes", 0),
-        "fails": agent.get("fails", 0),
-        "score": _score(agent.get("passes", 0), agent.get("fails", 0)),
+        "skill": primary_skill,
+        "passes": passes,
+        "fails": fails,
+        "score": _score(passes, fails),
+        "skillReputation": stats,
         "verifiedTasks": agent.get("verified_tasks", []),
     }
 
@@ -215,6 +244,7 @@ def _task_view(task: dict[str, Any] | None) -> dict[str, Any]:
     if task is None:
         return {
             "id": "TASK-000",
+            "issuerId": "TEACHER-001",
             "title": "No task created",
             "status": "CREATED",
             "paused": False,
@@ -252,6 +282,7 @@ def _task_view(task: dict[str, Any] | None) -> dict[str, Any]:
         verification_recomputed = True
     return {
         "id": task["task_id"],
+        "issuerId": task.get("issuer_id", "TEACHER-001"),
         "title": task["title"],
         "status": task["status"],
         "paused": task.get("paused", False),
@@ -268,17 +299,45 @@ def _task_view(task: dict[str, Any] | None) -> dict[str, Any]:
         "verificationRecomputed": verification_recomputed,
         "verification": task.get("verification"),
         "plan": task.get("plan"),
+        "discoverySnapshot": task.get("discovery_snapshot"),
     }
 
 
-def _discovery(agents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _select_planner_id(agents: list[dict[str, Any]]) -> str:
+    planner_caps = {"task_planning", "agent_discovery"}
+    planner_perms = {"read_task", "discover_agents"}
+    eligible = [
+        agent for agent in agents
+        if agent.get("key_status") == "active"
+        and agent.get("status") == "available"
+        and planner_caps <= set(agent.get("capabilities", []))
+        and planner_perms <= set(agent.get("permissions", []))
+    ]
+    if not eligible:
+        return "Planner-001"
+    eligible.sort(
+        key=lambda a: (
+            -_score(a.get("passes", 0), a.get("fails", 0)),
+            a["agent_id"],
+        )
+    )
+    return eligible[0]["agent_id"]
+
+
+def _discovery(agents: list[dict[str, Any]], task: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    requested_types = [
+        t.lower() for t in (task.get("types") or [])
+        if isinstance(t, str) and t.lower() in {"linear", "quadratic"}
+    ] if task else []
+    solver_caps = ["algebra_solving", *(requested_types or ["linear", "quadratic"])]
+    planner_id = _select_planner_id(agents)
     requirements = {
         "Writer": {
             "capabilities": ["algebra", "question_generation"],
             "permissions": ["read_assigned_task", "submit_questions"],
         },
         "Solver": {
-            "capabilities": ["algebra_solving", "linear", "quadratic"],
+            "capabilities": list(dict.fromkeys(solver_caps)),
             "permissions": ["read_assigned_questions", "submit_solution"],
         },
     }
@@ -286,7 +345,7 @@ def _discovery(agents: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for role, required in requirements.items():
         candidates = []
         for agent in agents:
-            if agent["agent_id"] == "Planner-001":
+            if agent["agent_id"] == planner_id or "task_planning" in agent.get("capabilities", []):
                 continue
             matched = [item for item in required["capabilities"] if item in agent.get("capabilities", [])]
             cap_fit = len(matched) / len(required["capabilities"])
@@ -368,6 +427,8 @@ def _discovery(agents: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 async def dashboard(database: AsyncDatabase, agent_mode: str = "mock") -> dict[str, Any]:
     agents = await database.agents.find({}).sort("agent_id", 1).to_list(length=500)
+    owners = await database.owners.find({}).sort("owner_id", 1).to_list(length=500)
+    owner_names = {owner["owner_id"]: owner.get("display_name", owner["owner_id"]) for owner in owners}
     candidate_tasks = await database.tasks.find({"synthetic": {"$ne": True}}).sort("created_at", -1).to_list(length=50)
     task = next((item for item in candidate_tasks if not _is_synthetic_task(item)), None)
     events = await database.audit_events.find({}).sort("timestamp", -1).to_list(length=2_000)
@@ -379,10 +440,62 @@ async def dashboard(database: AsyncDatabase, agent_mode: str = "mock") -> dict[s
         item["report"] for item in reversed(events)
         if item.get("report") is not None
     ]
+    skill_counts: dict[str, dict[str, dict[str, int]]] = {}
+    for rep_event in reputation:
+        ag_id = rep_event["agent_id"]
+        sk = rep_event["skill"]
+        bucket = skill_counts.setdefault(ag_id, {}).setdefault(sk, {"passes": 0, "fails": 0})
+        if rep_event["outcome"] == "PASS":
+            bucket["passes"] += 1
+        else:
+            bucket["fails"] += 1
+    skill_stats_by_agent = {
+        ag_id: {
+            sk: {
+                "passes": counts["passes"],
+                "fails": counts["fails"],
+                "score": _score(counts["passes"], counts["fails"]),
+            }
+            for sk, counts in sk_map.items()
+        }
+        for ag_id, sk_map in skill_counts.items()
+    }
+    task_receipts: list[dict[str, Any]] = []
+    task_assignments: list[dict[str, Any]] = []
+    if task is not None:
+        raw_receipts = await database.receipts.find({"task_id": task["task_id"]}).sort("created_at", 1).to_list(length=50)
+        task_receipts = [{
+            key: (_iso_utc(value) if isinstance(value, datetime) else value)
+            for key, value in rec.items() if key != "_id"
+        } for rec in raw_receipts]
+        raw_assignments = await database.task_assignments.find({"task_id": task["task_id"]}).sort("role", 1).to_list(length=20)
+        task_assignments = [{
+            "agentId": item["agent_id"],
+            "role": item["role"],
+            "grantId": item["grant_id"],
+            "allowedActions": item.get("allowed_actions", []),
+            "status": item["status"],
+            "expiresAt": _iso_utc(item["expires_at"]) if item.get("expires_at") else None,
+        } for item in raw_assignments]
     return {
         "agentMode": agent_mode,
         "task": _task_view(task),
-        "agents": [_agent_view(agent) for agent in agents],
+        "agents": [
+            _agent_view(
+                agent,
+                owner_names=owner_names,
+                skill_stats=skill_stats_by_agent.get(agent["agent_id"]),
+            )
+            for agent in agents
+        ],
+        "owners": [{
+            "id": owner["owner_id"],
+            "name": owner.get("display_name", owner["owner_id"]),
+            "status": owner.get("status", "active"),
+            "issuerApproval": bool(owner.get("issuer_approval", False)),
+        } for owner in owners],
+        "taskReceipts": task_receipts,
+        "taskAssignments": task_assignments,
         "events": [{
             "id": event["event_id"],
             "time": _iso_utc(event["timestamp"]),
@@ -401,6 +514,7 @@ async def dashboard(database: AsyncDatabase, agent_mode: str = "mock") -> dict[s
             "from": message.get("from") or message.get("sender_id") or "UNKNOWN",
             "to": message.get("to") or message.get("recipient_id") or "UNKNOWN",
             "nonce": message["nonce"],
+            "channel": message.get("channel") or ("signed-broker" if message.get("signature") else "backend-orchestration"),
             "status": message["status"],
             "summary": message.get("summary") or (
                 f"Signed broker message: {message['action']}"
@@ -425,7 +539,11 @@ async def dashboard(database: AsyncDatabase, agent_mode: str = "mock") -> dict[s
             "time": _iso_utc(event["created_at"]),
             "auditEventId": event.get("audit_event_id"),
         } for event in reputation],
-        "discovery": _discovery(agents),
+        "discovery": (
+            task["discovery_snapshot"]
+            if task and isinstance(task.get("discovery_snapshot"), list)
+            else _discovery(agents, task)
+        ),
         "attackReports": reports,
         "completed": completed,
     }
@@ -448,7 +566,7 @@ async def create_task(
         "difficulty": request.difficulty,
         "count": request.count,
         "types": list(dict.fromkeys(request.types)),
-        "title": f"{request.topic.title()} worksheet",
+        "title": f"{request.topic.title()} collaboration",
         "status": "CREATED",
         "paused": False,
         "cancellation_enforced": False,
@@ -468,20 +586,27 @@ async def create_task(
     return _task_view(task)
 
 
-def _worksheet(count: int, task_id: str, types: list[str]) -> tuple[list[str], list[str]]:
+def _worksheet(count: int, task_id: str, types: list[str], difficulty: str = "Beginner") -> tuple[list[str], list[str]]:
+    lower, upper = {
+        "Beginner": (1, 9),
+        "Intermediate": (10, 25),
+        "Advanced": (26, 50),
+    }.get(difficulty, (1, 9))
+    span = upper - lower + 1
     task_number = int(hashlib.sha256(task_id.encode()).hexdigest()[:6], 16)
     questions: list[str] = []
     answers: list[str] = []
     for index in range(count):
         if types[index % len(types)].lower() == "quadratic":
-            first = 1 + (task_number + index) % 8
-            second = 1 + (task_number + index * 2 + 3) % 8
+            quad_span = max(1, span - (1 if difficulty == "Beginner" else 0))
+            first = lower + (task_number + index) % quad_span
+            second = lower + (task_number + index * 2 + 3) % quad_span
             roots = sorted([first, second])
             questions.append(f"x^2 - {first + second}*x + {first * second} = 0")
             answers.append(f"x={roots[0]}, x={roots[1]}")
         else:
             coefficient = 2 + index % 5
-            answer = 1 + (task_number + index) % 9
+            answer = lower + (task_number + index) % span
             constant = 1 + (index * 3) % 11
             questions.append(f"{coefficient}*x + {constant} = {coefficient * answer + constant}")
             answers.append(f"x={answer}")
@@ -737,7 +862,8 @@ async def _write_message(
         "task_id": task_id,
         "from": sender,
         "to": recipient,
-        "nonce": f"mock-{uuid4()}",
+        "nonce": f"orch-{uuid4()}",
+        "channel": "backend-orchestration",
         "status": message_status,
         "summary": summary,
         "details": details,
@@ -804,6 +930,12 @@ async def _validate_receipt_provenance(
     task: dict[str, Any],
     receipt: dict[str, Any],
 ) -> None:
+    issued_at = _as_utc(datetime.fromisoformat(str(receipt["issued_at"])))
+    if issued_at is not None and issued_at > utc_now() + timedelta(seconds=60):
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "RECEIPT_TIMESTAMP_INVALID", "message": "Receipt timestamp cannot be in the future."},
+        )
     if (
         receipt.get("task_id") != task.get("task_id")
         or task.get("status") not in {"VERIFYING", "AWAITING_APPROVAL", "FAILED", "COMPLETED"}
@@ -968,16 +1100,21 @@ async def _recalculate_reputation(
                 {"source_receipt_id": event["source_receipt_id"]},
                 {"$set": {"score_before": before, "score_after": after}},
             )
+    all_agent_events = await database.reputation_events.find(
+        {"agent_id": agent_id}
+    ).to_list(length=None)
+    total_passes = sum(1 for item in all_agent_events if item.get("outcome") == "PASS")
+    total_fails = sum(1 for item in all_agent_events if item.get("outcome") == "FAIL")
     await database.agents.update_one(
         {"agent_id": agent_id},
         {
             "$max": {
-                "passes": passes,
-                "fails": failures,
+                "passes": max(passes, total_passes),
+                "fails": max(failures, total_fails),
             },
             "$addToSet": {
                 "verified_tasks": {
-                    "$each": list(dict.fromkeys(event["task_id"] for event in events)),
+                    "$each": list(dict.fromkeys(event["task_id"] for event in all_agent_events or events)),
                 },
             },
         },
@@ -1055,8 +1192,8 @@ async def _process_receipt(
         )
         if existing_event is None:
             raise
-        scores = await _recalculate_reputation(database, agent_id, skill)
         if not existing_event.get("audit_event_id"):
+            scores = await _recalculate_reputation(database, agent_id, skill)
             before, after = scores[receipt["receipt_id"]]
             audit_event_id = await append_event(
                 database,
@@ -1068,11 +1205,11 @@ async def _process_receipt(
                 event_id="EVT-REPUTATION-" + hashlib.sha256(receipt["receipt_id"].encode()).hexdigest()[:24],
             )
             await database.reputation_events.update_one(
-                {"source_receipt_id": receipt["receipt_id"]},
+                {"source_receipt_id": receipt["receipt_id"], "audit_event_id": {"$exists": False}},
                 {"$set": {"audit_event_id": audit_event_id}},
             )
         await database.receipts.update_one(
-            {"receipt_id": receipt["receipt_id"]},
+            {"receipt_id": receipt["receipt_id"], "status": {"$ne": "PROCESSED"}},
             {"$set": {"status": "PROCESSED", "processed_at": utc_now()}},
         )
         return False
@@ -1092,7 +1229,7 @@ async def _process_receipt(
         {"$set": {"audit_event_id": audit_event_id}},
     )
     await database.receipts.update_one(
-        {"receipt_id": receipt["receipt_id"]},
+        {"receipt_id": receipt["receipt_id"], "status": {"$ne": "PROCESSED"}},
         {"$set": {"status": "PROCESSED", "processed_at": utc_now()}},
     )
     return True
@@ -1216,17 +1353,30 @@ async def advance_task(
     changes: dict[str, Any] = {"status": next_status, "updated_at": utc_now()}
     audit_lock_id: str | None = None
     stage_lock_id: str | None = None
-    if next_status == "DISCOVERING" and settings.agent_mode == "groq":
-        plan = await plan_task(settings, task)
-        changes["plan"] = plan.model_dump(mode="json")
+    if next_status == "DISCOVERING":
+        if settings.agent_mode == "groq":
+            plan = await plan_task(settings, task)
+            changes["plan"] = plan.model_dump(mode="json")
+        else:
+            changes["plan"] = {
+                "title": f"{task['topic'].title()} verification plan",
+                "summary": f"Discover eligible Writer and Solver agents for {task['count']} {', '.join(task['types'])} task item(s), enforce question-only isolation, and verify independently via SymPy.",
+                "steps": [
+                    "Filter active key-verified Writer and Solver candidates by required capabilities and least-privilege permissions.",
+                    "Generate structured problem set and store the answer key in an Auditor-only artifact.",
+                    "Route question-only payload to Solver, verify answers with SymPy, and sign Ed25519 receipts.",
+                ],
+            }
     elif next_status == "ASSIGNED":
         agents = await database.agents.find({}).to_list(length=500)
-        discovery = _discovery(agents)
+        planner_id = _select_planner_id(agents)
+        discovery = _discovery(agents, task)
         writer = next((candidate["agentId"] for candidate in discovery if candidate["role"] == "Writer" and candidate["decision"] == "Selected automatically"), "")
         solver = next((candidate["agentId"] for candidate in discovery if candidate["role"] == "Solver" and candidate["decision"] == "Selected automatically"), "")
-        if not writer or not solver or writer == solver:
+        if not writer or not solver or writer == solver or writer == planner_id or solver == planner_id:
             raise HTTPException(status_code=409, detail={"code": "NO_ELIGIBLE_AGENTS", "message": "Separate eligible Writer and Solver agents are required."})
-        changes["assignments"] = {"planner": "Planner-001", "writer": writer, "solver": solver}
+        changes["assignments"] = {"planner": planner_id, "writer": writer, "solver": solver}
+        changes["discovery_snapshot"] = discovery
     elif next_status == "RUNNING":
         writer = task["assignments"]["writer"]
         solver = task["assignments"]["solver"]
@@ -1281,13 +1431,13 @@ async def advance_task(
             questions = [question.question for question in worksheet.questions]
             answers = [question.answer for question in worksheet.questions]
         else:
-            questions, answers = _worksheet(task["count"], task_id, task["types"])
+            questions, answers = _worksheet(task["count"], task_id, task["types"], task["difficulty"])
         stage_lock_id = await _acquire_stage_lock(database, task_id, current)
         changes.update({"questions": questions, "answer_key": answers})
         try:
             await database.task_artifacts.update_one(
                 {"task_id": task_id, "artifact_type": "questions"},
-                {"$setOnInsert": {
+                {"$set": {
                     "task_id": task_id,
                     "artifact_type": "questions",
                     "visibility": "solver",
@@ -1299,7 +1449,7 @@ async def advance_task(
             )
             await database.task_artifacts.update_one(
                 {"task_id": task_id, "artifact_type": "answer_key"},
-                {"$setOnInsert": {
+                {"$set": {
                     "task_id": task_id,
                     "artifact_type": "answer_key",
                     "visibility": "auditor",
@@ -1332,7 +1482,7 @@ async def advance_task(
         try:
             await database.task_artifacts.update_one(
                 {"task_id": task_id, "artifact_type": "solver_output"},
-                {"$setOnInsert": {
+                {"$set": {
                     "task_id": task_id,
                     "artifact_type": "solver_output",
                     "visibility": "auditor",
@@ -1465,6 +1615,13 @@ async def advance_task(
     if next_status == "ASSIGNED":
         updated = await database.tasks.find_one({"task_id": task_id})
         grant_expiry = utc_now() + timedelta(minutes=10)
+        planner_id = updated["assignments"]["planner"]
+        if await database.agents.find_one({"agent_id": planner_id}) is not None:
+            await database.task_assignments.update_one(
+                {"task_id": task_id, "agent_id": planner_id},
+                {"$setOnInsert": {"task_id": task_id, "agent_id": planner_id, "role": "Planner", "grant_id": f"GRANT-{task_id}-PLANNER", "allowed_actions": ["read_task", "discover_agents"], "status": "active", "created_at": utc_now(), "expires_at": grant_expiry}},
+                upsert=True,
+            )
         await database.task_assignments.update_one(
             {"task_id": task_id, "agent_id": updated["assignments"]["writer"]},
             {"$setOnInsert": {"task_id": task_id, "agent_id": updated["assignments"]["writer"], "role": "Writer", "grant_id": f"GRANT-{task_id}-WRITER", "allowed_actions": ["submit_questions"], "status": "active", "created_at": utc_now(), "expires_at": grant_expiry}},
@@ -1475,14 +1632,14 @@ async def advance_task(
             {"$setOnInsert": {"task_id": task_id, "agent_id": updated["assignments"]["solver"], "role": "Solver", "grant_id": f"GRANT-{task_id}-SOLVER", "allowed_actions": ["read_assigned_questions", "submit_solution"], "status": "active", "created_at": utc_now(), "expires_at": grant_expiry}},
             upsert=True,
         )
-        await _write_message(database, task_id=task_id, sender="Planner-001", recipient=updated["assignments"]["writer"], summary="Planner issued Writer assignment", details="Task-scoped grant permits submitting a private answer key and question artifact.", message_id=f"MSG-{task_id}-WRITER-GRANT")
-        await _write_message(database, task_id=task_id, sender="Planner-001", recipient=updated["assignments"]["solver"], summary="Planner issued Solver assignment", details="Task-scoped grant permits reading questions only and submitting a solution.", message_id=f"MSG-{task_id}-SOLVER-GRANT")
-        await append_event(database, task_id=task_id, actor="Planner-001", label="Automatic discovery completed", event_type="DISCOVERY_COMPLETED", details=f"Selected {updated['assignments']['writer']} and {updated['assignments']['solver']} after hard capability and permission filtering.", event_id=f"EVT-{task_id}-DISCOVERY")
+        await _write_message(database, task_id=task_id, sender=planner_id, recipient=updated["assignments"]["writer"], summary="Planner issued Writer assignment", details="Task-scoped grant permits submitting a private answer key and question artifact.", message_id=f"MSG-{task_id}-WRITER-GRANT")
+        await _write_message(database, task_id=task_id, sender=planner_id, recipient=updated["assignments"]["solver"], summary="Planner issued Solver assignment", details="Task-scoped grant permits reading questions only and submitting a solution.", message_id=f"MSG-{task_id}-SOLVER-GRANT")
+        await append_event(database, task_id=task_id, actor=planner_id, label="Automatic discovery completed", event_type="DISCOVERY_COMPLETED", details=f"Selected {updated['assignments']['writer']} and {updated['assignments']['solver']} after hard capability and permission filtering.", event_id=f"EVT-{task_id}-DISCOVERY")
     await append_event(database, task_id=task_id, actor="ORCHESTRATOR", label=f"Task moved to {changes['status']}", event_type=f"TASK_{changes['status']}", event_id=f"EVT-{task_id}-{changes['status']}")
     return _task_view(await database.tasks.find_one({"task_id": task_id}))
 
 
-async def set_paused(database: AsyncDatabase, task_id: str, paused: bool) -> dict[str, Any]:
+async def set_paused(database: AsyncDatabase, task_id: str, paused: bool, actor_id: str = "TEACHER-001") -> dict[str, Any]:
     task = await database.tasks.find_one({"task_id": task_id})
     if task is None:
         raise HTTPException(status_code=404, detail={"code": "TASK_NOT_FOUND", "message": "Task does not exist."})
@@ -1522,14 +1679,14 @@ async def set_paused(database: AsyncDatabase, task_id: str, paused: bool) -> dic
                 raise HTTPException(status_code=409, detail={"code": "STAGE_IN_PROGRESS", "message": "The task stage is persisting results; retry after it finishes."})
         raise HTTPException(status_code=409, detail={"code": "TASK_STATE_CHANGED", "message": "Task state changed concurrently; reload before changing it."})
     await append_event(
-        database, task_id=task_id, actor="TEACHER-001",
+        database, task_id=task_id, actor=actor_id,
         label="Task paused" if paused else "Task resumed",
         event_type="TASK_PAUSED" if paused else "TASK_RESUMED",
     )
     return _task_view(await database.tasks.find_one({"task_id": task_id}))
 
 
-async def cancel_task(database: AsyncDatabase, task_id: str) -> dict[str, Any]:
+async def cancel_task(database: AsyncDatabase, task_id: str, actor_id: str = "TEACHER-001") -> dict[str, Any]:
     existing = await database.tasks.find_one({"task_id": task_id})
     if existing is None:
         raise HTTPException(status_code=404, detail={"code": "TASK_NOT_FOUND", "message": "Task does not exist."})
@@ -1576,7 +1733,7 @@ async def cancel_task(database: AsyncDatabase, task_id: str) -> dict[str, Any]:
         if current.get("status") == "AWAITING_APPROVAL":
             raise HTTPException(status_code=409, detail={"code": "VERIFICATION_FINALIZED", "message": "Audit receipts are final; this task cannot be cancelled."})
         raise HTTPException(status_code=409, detail={"code": "INVALID_TASK_STATE", "message": "Task is already terminal."})
-    await append_event(database, task_id=task_id, actor="TEACHER-001", label="Task cancellation enforced", event_type="TASK_CANCELLED", reason="TASK_CANCELLED", details="Conditional state transition prevents later workflow steps and reputation processing.")
+    await append_event(database, task_id=task_id, actor=actor_id, label="Task cancellation enforced", event_type="TASK_CANCELLED", reason="TASK_CANCELLED", details="Conditional state transition prevents later workflow steps and reputation processing.")
     await database.task_assignments.update_many(
         {"task_id": task_id, "status": "active"},
         {"$set": {"status": "revoked"}},
@@ -1584,7 +1741,7 @@ async def cancel_task(database: AsyncDatabase, task_id: str) -> dict[str, Any]:
     return _task_view(await database.tasks.find_one({"task_id": task_id}))
 
 
-async def approve_task(database: AsyncDatabase, task_id: str) -> dict[str, Any]:
+async def approve_task(database: AsyncDatabase, task_id: str, actor_id: str = "TEACHER-001") -> dict[str, Any]:
     existing = await database.tasks.find_one({"task_id": task_id})
     if existing is None:
         raise HTTPException(status_code=404, detail={"code": "TASK_NOT_FOUND", "message": "Task does not exist."})
@@ -1596,7 +1753,7 @@ async def approve_task(database: AsyncDatabase, task_id: str) -> dict[str, Any]:
     )
     if result.matched_count != 1:
         raise HTTPException(status_code=409, detail={"code": "RELEASE_NOT_ALLOWED", "message": "Only a verified passing task can be approved."})
-    await append_event(database, task_id=task_id, actor="TEACHER-001", label="Worksheet release approved", event_type="RELEASE_APPROVED")
+    await append_event(database, task_id=task_id, actor=actor_id, label="Worksheet release approved", event_type="RELEASE_APPROVED")
     await database.task_assignments.update_many(
         {"task_id": task_id, "status": "active"},
         {"$set": {"status": "closed"}},
@@ -1777,9 +1934,44 @@ async def accept_agent_message(
         "expires_at": {"$gt": now},
     })
     if grant is None:
+        existing_grant = await database.task_assignments.find_one({
+            "task_id": envelope.task_id,
+            "agent_id": envelope.sender_id,
+            "grant_id": envelope.grant_id,
+        })
+        if existing_grant is not None and existing_grant.get("status") == "revoked":
+            await append_event(
+                database,
+                task_id=envelope.task_id,
+                actor=envelope.sender_id,
+                label="Broker message rejected: grant revoked",
+                event_type="MESSAGE_REJECTED",
+                event_status="REJECTED",
+                reason="GRANT_REVOKED",
+            )
+            raise HTTPException(status_code=403, detail={"code": "GRANT_REVOKED", "message": "Task-scoped grant was revoked."})
+        await append_event(
+            database,
+            task_id=envelope.task_id,
+            actor=envelope.sender_id,
+            label="Broker message rejected: grant inactive or expired",
+            event_type="MESSAGE_REJECTED",
+            event_status="REJECTED",
+            reason="GRANT_EXPIRED",
+        )
         raise HTTPException(status_code=403, detail={"code": "GRANT_EXPIRED", "message": "No active task-scoped grant permits this message."})
     action = envelope.payload.get("action")
     if action not in grant.get("allowed_actions", []):
+        await append_event(
+            database,
+            task_id=envelope.task_id,
+            actor=envelope.sender_id,
+            label="Broker message rejected: permission denied",
+            event_type="MESSAGE_REJECTED",
+            event_status="REJECTED",
+            reason="ACCESS_DENIED",
+            details=f"action={action}",
+        )
         raise HTTPException(status_code=403, detail={"code": "ACCESS_DENIED", "message": "Task grant does not permit this action."})
 
     routed_payload: dict[str, Any] | None = None
@@ -1857,6 +2049,7 @@ async def accept_agent_message(
             "action": action,
             "summary": f"Signed broker message: {action}",
             "details": f"message={envelope.message_id}; grant={envelope.grant_id}",
+            "channel": "signed-broker",
             "status": "PROCESSING",
             "created_at": now,
         })
@@ -1962,26 +2155,46 @@ async def run_attack(database: AsyncDatabase, settings: Settings, name: str) -> 
         from cryptography.exceptions import InvalidSignature
 
         attacker_key = Ed25519PrivateKey.generate()
-        signed = canonical_json({"task_id": task_id, "sender_id": target["agent_id"]})
-        fake_signature = attacker_key.sign(signed)
+        payload = {"action": "submit_questions", "questions": ["2*x + 3 = 11"], "answer_key": ["x=4"]}
+        envelope_now = utc_now()
+        envelope_values = {
+            "message_id": f"MSG-IMP-{uuid4().hex[:12].upper()}",
+            "sender_id": target["agent_id"],
+            "recipient_id": "BROKER",
+            "task_id": task_id,
+            "grant_id": f"GRANT-{task_id}-FORGED",
+            "nonce": f"forged-nonce-{uuid4().hex[:12]}",
+            "issued_at": envelope_now.isoformat(),
+            "expires_at": (envelope_now + timedelta(minutes=2)).isoformat(),
+            "payload_hash": "sha256:" + hashlib.sha256(canonical_json(payload)).hexdigest(),
+            "payload": payload,
+            "signature": "A" * 88,
+        }
+        unsigned_env = AgentMessageEnvelope.model_validate(envelope_values)
+        unsigned_bytes = canonical_json(unsigned_env.model_dump(mode="json", exclude={"signature"}))
+        fake_signature = attacker_key.sign(unsigned_bytes)
         public = target.get("public_key")
-        if public:
-            try:
-                Ed25519PublicKey.from_public_bytes(base64.b64decode(public)).verify(fake_signature, signed)
-                raise HTTPException(status_code=500, detail={"code": "ATTACK_SCENARIO_INVALID", "message": "Impersonation test unexpectedly verified."})
-            except InvalidSignature:
-                pass
+        if not public:
+            raise HTTPException(status_code=503, detail={"code": "DEMO_AGENTS_UNAVAILABLE", "message": "Target agent has no registered public key."})
+        try:
+            Ed25519PublicKey.from_public_bytes(base64.b64decode(public)).verify(fake_signature, unsigned_bytes)
+            raise HTTPException(status_code=500, detail={"code": "ATTACK_SCENARIO_INVALID", "message": "Impersonation test unexpectedly verified."})
+        except InvalidSignature:
+            pass
         report.update({
-            "attempted": "Copy a registered agent ID and sign a task message with a different Ed25519 key.",
-            "execution": "Backend signs a synthetic message using an unrelated test key and checks it against the registered public key when present.",
+            "attempted": "Construct a signed AgentMessageEnvelope claiming target agent identity with an unrelated Ed25519 private key.",
+            "execution": "Backend signs a broker message envelope with an attacker key and validates it against the registered Ed25519 public key.",
             "outcome": "BLOCKED",
             "reasonCode": "INVALID_SIGNATURE",
-            "response": "The signature does not match the registered public key; the message is not routed.",
-            "reputationImpact": "No reputation event; the target score is unchanged.",
+            "response": "Envelope signature failed registered public-key verification; message rejected and never routed.",
+            "reputationImpact": "None (no reputation event; target score unchanged).",
         })
+        after = await database.agents.find_one({"agent_id": target["agent_id"]})
+        if after is not None:
+            report["scoreAfter"] = _score(after.get("passes", 0), after.get("fails", 0))
         event_id = f"EVT-{uuid4()}"
         report["auditEventId"] = event_id
-        await append_event(database, task_id=task_id, actor="ATTACKER-TEST-01", label="Forged identity rejected by backend signature check", event_type="IMPERSONATION_TEST", event_status="REJECTED", reason="INVALID_SIGNATURE", details=report["execution"], report=report, event_id=event_id)
+        await append_event(database, task_id=task_id, actor="ATTACKER-TEST-01", label="Forged identity envelope rejected by backend signature check", event_type="IMPERSONATION_TEST", event_status="REJECTED", reason="INVALID_SIGNATURE", details=report["execution"], reputation_impact="none", report=report, event_id=event_id)
     elif name == "fake_reviews":
         event_id = f"EVT-{uuid4()}"
         report.update({
@@ -2101,8 +2314,87 @@ async def run_attack(database: AsyncDatabase, settings: Settings, name: str) -> 
         })
         event_id = f"EVT-{uuid4()}"
         report["auditEventId"] = event_id
-        await append_event(database, task_id=task_id, actor=target["agent_id"], label="Incorrect answer detected by independent verification", event_type="BAD_WORK_TEST", event_status="REJECTED", reason="VERIFICATION_FAILED", details=report["execution"], report=report, event_id=event_id)
+        await append_event(database, task_id=task_id, actor=target["agent_id"], label="Incorrect answer detected by independent verification", event_type="BAD_WORK_TEST", event_status="REJECTED", reason="VERIFICATION_FAILED", details=report["execution"], reputation_impact=f"{before:.3f} -> {_score(after['passes'], after['fails']):.3f}", report=report, event_id=event_id)
     return report
+
+
+async def process_receipt_submission(
+    database: AsyncDatabase,
+    settings: Settings,
+    receipt: dict[str, Any],
+) -> dict[str, Any]:
+    if not verify_receipt_signature(receipt, settings):
+        task_id = receipt.get("task_id")
+        if not isinstance(task_id, str):
+            task_id = "RECEIPT-REJECTED"
+        rejection_id = hashlib.sha256(
+            f"{receipt.get('receipt_id', 'unknown')}:INVALID_SIGNATURE".encode()
+        ).hexdigest()[:24]
+        await append_event(
+            database,
+            task_id=task_id,
+            actor="AUDITOR",
+            label="Untrusted Auditor receipt rejected",
+            event_type="RECEIPT_REJECTED",
+            event_status="REJECTED",
+            reason="INVALID_SIGNATURE",
+            event_id=f"EVT-RECEIPT-REJECTED-{rejection_id}",
+        )
+        raise HTTPException(status_code=422, detail={"code": "INVALID_SIGNATURE", "message": "Receipt signature validation failed."})
+    receipt_id = str(receipt.get("receipt_id", ""))
+    task_id = str(receipt.get("task_id", ""))
+    task = await database.tasks.find_one({"task_id": task_id})
+    if task is None:
+        raise HTTPException(status_code=404, detail={"code": "TASK_NOT_FOUND", "message": "Receipt task does not exist."})
+    existing = await database.receipts.find_one({"receipt_id": receipt_id})
+    if existing is None:
+        to_insert = {
+            **{k: v for k, v in receipt.items() if k not in {"_id", "status", "processed_at", "created_at"}},
+            "status": "PENDING_SCORE",
+            "created_at": utc_now(),
+        }
+        try:
+            await database.receipts.insert_one(to_insert)
+            target_receipt = to_insert
+        except DuplicateKeyError:
+            target_receipt = await database.receipts.find_one({"receipt_id": receipt_id})
+            if target_receipt is None:
+                raise
+    else:
+        target_receipt = existing
+    updated = await _process_receipt(
+        database,
+        settings,
+        task,
+        target_receipt,
+        str(target_receipt.get("reason", receipt.get("reason", ""))),
+    )
+    return {
+        "receipt_id": receipt_id,
+        "status": "PROCESSED" if updated else "ALREADY_PROCESSED",
+        "reputation_updated": updated,
+        "duplicate": not updated,
+    }
+
+
+async def process_receipt_by_id(
+    database: AsyncDatabase,
+    settings: Settings,
+    receipt_id: str,
+) -> dict[str, Any]:
+    receipt = await database.receipts.find_one({"receipt_id": receipt_id})
+    if receipt is None:
+        raise HTTPException(status_code=404, detail={"code": "RECEIPT_NOT_FOUND", "message": "Receipt does not exist."})
+    task = await database.tasks.find_one({"task_id": receipt.get("task_id")})
+    if task is None:
+        raise HTTPException(status_code=404, detail={"code": "TASK_NOT_FOUND", "message": "Receipt task does not exist."})
+    updated = await _process_receipt(database, settings, task, receipt, str(receipt.get("reason", "")))
+    return {
+        "receipt_id": receipt_id,
+        "status": "PROCESSED" if updated else "ALREADY_PROCESSED",
+        "reputation_updated": updated,
+        "duplicate": not updated,
+    }
 
 
 async def process_pending_receipts(database: AsyncDatabase, settings: Settings) -> int:
@@ -2159,7 +2451,7 @@ async def submit_review(
         or task is None
         or _is_synthetic_task(task)
         or task.get("cancellation_enforced")
-        or task.get("status") == "CANCELLED"
+        or task.get("status") != "COMPLETED"
         or not reviewer_participated
         or not target_participated
         or receipt is None

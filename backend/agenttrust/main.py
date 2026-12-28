@@ -1,19 +1,32 @@
 from contextlib import asynccontextmanager
+import os
 import re
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, HTTPException, Request, status
+from dotenv import dotenv_values
+from fastapi import Body, Depends, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pymongo.asynchronous.database import AsyncDatabase
 
 from agenttrust.api import service
-from agenttrust.api.schemas import AgentCreate, AgentMessageEnvelope, KeyProof, PauseTask, ReviewCreate, TaskCreate
+from agenttrust.api.schemas import (
+    AgentCreate,
+    AgentMessageEnvelope,
+    KeyProof,
+    PauseTask,
+    ReviewCreate,
+    TaskCreate,
+    UnifiedSessionRequest,
+)
 from agenttrust.api.security import (
     auditor_key_id,
     encoded_public_key,
+    ensure_distinct_demo_tokens,
     load_auditor_public_key,
     require_demo_admin,
-    require_teacher,
+    require_demo_user,
+    validate_unified_demo_session,
 )
 from agenttrust.database.client import open_database
 from agenttrust.settings import Settings
@@ -33,6 +46,15 @@ async def lifespan(app: FastAPI):
         await handle.close()
 
 
+def _allowed_cors_origins() -> list[str]:
+    env_value = os.getenv("CORS_ORIGINS")
+    if env_value is None:
+        env_value = dotenv_values(".env").get("CORS_ORIGINS")
+    raw = env_value or "http://localhost:5173,http://127.0.0.1:5173"
+    origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    return origins or ["http://localhost:5173", "http://127.0.0.1:5173"]
+
+
 app = FastAPI(
     title="AgentTrust API",
     version="1.0.0",
@@ -41,13 +63,13 @@ app = FastAPI(
 )
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=_allowed_cors_origins(),
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH"],
     allow_headers=["Authorization", "Content-Type"],
 )
 
-TeacherDep = Annotated[str, Depends(require_teacher)]
+DemoUserDep = Annotated[str, Depends(require_demo_user)]
 AdminDep = Annotated[str, Depends(require_demo_admin)]
 
 
@@ -70,6 +92,7 @@ async def health(request: Request) -> dict[str, Any]:
         "mode": settings.agent_mode if settings else "mock",
         "teacher_auth_configured": bool(settings and settings.teacher_demo_token),
         "demo_admin_auth_configured": bool(settings and settings.demo_admin_token),
+        "demo_credentials_exposed": bool(settings and settings.expose_demo_credentials),
         "auditor_signing_configured": bool(
             settings
             and settings.auditor_private_key
@@ -80,9 +103,82 @@ async def health(request: Request) -> dict[str, Any]:
     }
 
 
+@app.get("/api/v1/demo/credentials")
+async def get_demo_credentials(request: Request) -> JSONResponse:
+    settings: Settings | None = getattr(request.app.state, "settings", None)
+    headers = {"Cache-Control": "no-store"}
+    if settings is None or not settings.expose_demo_credentials:
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={
+                "detail": {
+                    "code": "DEMO_CREDENTIALS_DISABLED",
+                    "message": "Public demo credential display is disabled outside hackathon demo deployments.",
+                }
+            },
+            headers=headers,
+        )
+    ensure_distinct_demo_tokens(settings)
+    return JSONResponse(
+        status_code=status.HTTP_200_OK,
+        content={
+            "enabled": True,
+            "teacher_demo_token": (
+                settings.teacher_demo_token.get_secret_value()
+                if settings.teacher_demo_token is not None
+                else None
+            ),
+            "demo_admin_token": (
+                settings.demo_admin_token.get_secret_value()
+                if settings.demo_admin_token is not None
+                else None
+            ),
+        },
+        headers=headers,
+    )
+
+
+@app.post("/api/v1/auth/session")
+async def create_unified_auth_session(
+    payload: UnifiedSessionRequest,
+    request: Request,
+) -> JSONResponse:
+    settings: Settings | None = getattr(request.app.state, "settings", None)
+    if settings is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "SETTINGS_UNAVAILABLE", "message": "Backend settings are not initialized."},
+        )
+    session_info = validate_unified_demo_session(
+        settings,
+        payload.teacher_demo_token.get_secret_value().strip(),
+        payload.demo_admin_token.get_secret_value().strip(),
+    )
+    return JSONResponse(
+        status_code=status.HTTP_200_OK,
+        content=session_info,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/v1/auth/session")
+async def get_auth_session(actor_id: DemoUserDep) -> dict[str, Any]:
+    is_admin = actor_id == "DEMO-ADMIN"
+    return {
+        "actor": actor_id,
+        "role": "demo_admin" if is_admin else "demo_user",
+        "role_label": "Demo Admin" if is_admin else "Demo User",
+        "permissions": (
+            ["read", "tasks", "attacks", "admin"]
+            if is_admin
+            else ["read", "tasks", "attacks"]
+        ),
+    }
+
+
 @app.get("/api/v1/dashboard")
 async def get_dashboard(
-    _: TeacherDep,
+    _: DemoUserDep,
     request: Request,
     database: Annotated[AsyncDatabase, Depends(_database)],
 ) -> dict[str, Any]:
@@ -91,7 +187,7 @@ async def get_dashboard(
 
 @app.get("/api/v1/agents")
 async def list_agents(
-    _: TeacherDep,
+    _: DemoUserDep,
     database: Annotated[AsyncDatabase, Depends(_database)],
     q: str | None = None,
     status_filter: str | None = None,
@@ -120,7 +216,7 @@ async def list_agents(
 @app.get("/api/v1/agents/{agent_id}")
 async def get_agent(
     agent_id: str,
-    _: TeacherDep,
+    _: DemoUserDep,
     database: Annotated[AsyncDatabase, Depends(_database)],
 ) -> dict[str, Any]:
     agent = await database.agents.find_one({"agent_id": agent_id})
@@ -132,7 +228,7 @@ async def get_agent(
 @app.post("/api/v1/agents/register", status_code=201)
 async def register_agent(
     payload: AgentCreate,
-    _: TeacherDep,
+    _: DemoUserDep,
     database: Annotated[AsyncDatabase, Depends(_database)],
 ) -> dict[str, Any]:
     return await service.register_agent(database, payload)
@@ -141,7 +237,7 @@ async def register_agent(
 @app.post("/api/v1/agents/{agent_id}/key-challenge")
 async def create_agent_key_challenge(
     agent_id: str,
-    _: TeacherDep,
+    _: DemoUserDep,
     database: Annotated[AsyncDatabase, Depends(_database)],
 ) -> dict[str, str]:
     return await service.create_key_challenge(database, agent_id)
@@ -151,7 +247,7 @@ async def create_agent_key_challenge(
 async def prove_agent_key(
     agent_id: str,
     payload: KeyProof,
-    _: TeacherDep,
+    _: DemoUserDep,
     database: Annotated[AsyncDatabase, Depends(_database)],
 ) -> dict[str, Any]:
     return await service.prove_agent_key(database, agent_id, payload)
@@ -160,7 +256,7 @@ async def prove_agent_key(
 @app.get("/api/v1/agents/{agent_id}/reputation")
 async def get_reputation(
     agent_id: str,
-    _: TeacherDep,
+    _: DemoUserDep,
     database: Annotated[AsyncDatabase, Depends(_database)],
 ) -> dict[str, Any]:
     agent = await database.agents.find_one({"agent_id": agent_id})
@@ -178,7 +274,7 @@ async def get_reputation(
 @app.get("/api/v1/agents/{agent_id}/reputation/history")
 async def get_reputation_history(
     agent_id: str,
-    _: TeacherDep,
+    _: DemoUserDep,
     database: Annotated[AsyncDatabase, Depends(_database)],
 ) -> dict[str, Any]:
     events = await database.reputation_events.find({"agent_id": agent_id}).sort("created_at", -1).to_list(length=500)
@@ -197,7 +293,7 @@ async def get_reputation_history(
 @app.get("/api/v1/agents/{agent_id}/reviews")
 async def get_agent_reviews(
     agent_id: str,
-    _: TeacherDep,
+    _: DemoUserDep,
     database: Annotated[AsyncDatabase, Depends(_database)],
 ) -> dict[str, Any]:
     reviews = await database.review_attempts.find({"target_agent_id": agent_id}).sort("created_at", -1).to_list(length=500)
@@ -207,7 +303,7 @@ async def get_agent_reviews(
 @app.post("/api/v1/tasks", status_code=201)
 async def create_task(
     payload: TaskCreate,
-    issuer_id: TeacherDep,
+    issuer_id: DemoUserDep,
     request: Request,
     database: Annotated[AsyncDatabase, Depends(_database)],
 ) -> dict[str, Any]:
@@ -217,7 +313,7 @@ async def create_task(
 @app.get("/api/v1/tasks/{task_id}")
 async def get_task(
     task_id: str,
-    _: TeacherDep,
+    _: DemoUserDep,
     database: Annotated[AsyncDatabase, Depends(_database)],
 ) -> dict[str, Any]:
     task = await database.tasks.find_one({"task_id": task_id})
@@ -229,7 +325,7 @@ async def get_task(
 @app.get("/api/v1/tasks/{task_id}/assignments")
 async def get_task_assignments(
     task_id: str,
-    _: TeacherDep,
+    _: DemoUserDep,
     database: Annotated[AsyncDatabase, Depends(_database)],
 ) -> dict[str, Any]:
     task = await database.tasks.find_one({"task_id": task_id})
@@ -246,10 +342,26 @@ async def get_task_assignments(
     } for item in assignments]}
 
 
+@app.get("/api/v1/tasks/{task_id}/receipts")
+async def get_task_receipts(
+    task_id: str,
+    _: DemoUserDep,
+    database: Annotated[AsyncDatabase, Depends(_database)],
+) -> dict[str, Any]:
+    task = await database.tasks.find_one({"task_id": task_id})
+    if task is None:
+        raise HTTPException(status_code=404, detail={"code": "TASK_NOT_FOUND", "message": "Task does not exist."})
+    receipts = await database.receipts.find({"task_id": task_id}).sort("created_at", 1).to_list(length=50)
+    return {"items": [{
+        key: (service._iso_utc(value) if hasattr(value, "isoformat") else value)
+        for key, value in item.items() if key != "_id"
+    } for item in receipts]}
+
+
 @app.post("/api/v1/tasks/{task_id}/start")
 async def start_task(
     task_id: str,
-    _: TeacherDep,
+    _: DemoUserDep,
     request: Request,
     database: Annotated[AsyncDatabase, Depends(_database)],
 ) -> dict[str, Any]:
@@ -259,7 +371,7 @@ async def start_task(
 @app.post("/api/v1/tasks/{task_id}/advance")
 async def advance_task(
     task_id: str,
-    _: TeacherDep,
+    _: DemoUserDep,
     request: Request,
     database: Annotated[AsyncDatabase, Depends(_database)],
 ) -> dict[str, Any]:
@@ -270,34 +382,34 @@ async def advance_task(
 async def pause_task(
     task_id: str,
     payload: PauseTask,
-    _: TeacherDep,
+    actor_id: DemoUserDep,
     database: Annotated[AsyncDatabase, Depends(_database)],
 ) -> dict[str, Any]:
-    return await service.set_paused(database, task_id, payload.paused)
+    return await service.set_paused(database, task_id, payload.paused, actor_id)
 
 
 @app.post("/api/v1/tasks/{task_id}/cancel")
 async def cancel_task(
     task_id: str,
-    _: TeacherDep,
+    actor_id: DemoUserDep,
     database: Annotated[AsyncDatabase, Depends(_database)],
 ) -> dict[str, Any]:
-    return await service.cancel_task(database, task_id)
+    return await service.cancel_task(database, task_id, actor_id)
 
 
 @app.post("/api/v1/tasks/{task_id}/approve")
 async def approve_task(
     task_id: str,
-    _: TeacherDep,
+    actor_id: DemoUserDep,
     database: Annotated[AsyncDatabase, Depends(_database)],
 ) -> dict[str, Any]:
-    return await service.approve_task(database, task_id)
+    return await service.approve_task(database, task_id, actor_id)
 
 
 @app.get("/api/v1/tasks/{task_id}/events")
 async def get_task_events(
     task_id: str,
-    _: TeacherDep,
+    _: DemoUserDep,
     database: Annotated[AsyncDatabase, Depends(_database)],
 ) -> dict[str, Any]:
     events = await database.audit_events.find({"task_id": task_id}).sort("timestamp", 1).to_list(length=1_000)
@@ -325,7 +437,7 @@ async def accept_agent_message(
 @app.post("/api/v1/reviews", status_code=201)
 async def submit_review(
     payload: ReviewCreate,
-    _: TeacherDep,
+    _: DemoUserDep,
     database: Annotated[AsyncDatabase, Depends(_database)],
 ) -> dict[str, Any]:
     return await service.submit_review(database, payload.model_dump())
@@ -334,7 +446,7 @@ async def submit_review(
 @app.post("/api/v1/attacks/{name}/run")
 async def run_attack(
     name: str,
-    _: AdminDep,
+    _: DemoUserDep,
     database: Annotated[AsyncDatabase, Depends(_database)],
     request: Request,
 ) -> dict[str, Any]:
@@ -346,8 +458,21 @@ async def recover_pending_receipts(
     _: AdminDep,
     request: Request,
     database: Annotated[AsyncDatabase, Depends(_database)],
-) -> dict[str, int]:
+    payload: dict[str, Any] | None = Body(default=None),
+) -> dict[str, Any]:
+    if payload is not None:
+        return await service.process_receipt_submission(database, request.app.state.settings, payload)
     return {"processed": await service.process_pending_receipts(database, request.app.state.settings)}
+
+
+@app.post("/api/v1/internal/receipts/{receipt_id}/process")
+async def process_single_receipt(
+    receipt_id: str,
+    _: AdminDep,
+    request: Request,
+    database: Annotated[AsyncDatabase, Depends(_database)],
+) -> dict[str, Any]:
+    return await service.process_receipt_by_id(database, request.app.state.settings, receipt_id)
 
 
 @app.post("/api/v1/internal/audit/{task_id}")
